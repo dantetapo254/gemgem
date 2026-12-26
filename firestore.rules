@@ -1,0 +1,303 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net — default deny all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Global Hardened Helpers
+    // ------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isValidSymbol(symbol) {
+      return symbol is string && symbol.size() >= 2 && symbol.size() <= 20 && symbol.matches('^[A-Z0-9/\\-]+$');
+    }
+
+    function isValidBroker(broker) {
+      return broker is string && broker.size() <= 24 && broker in [
+        'paper', 'binance', 'bybit', 'coinbase', 'kraken', 'okx',
+        'exness', 'deriv', 'mt5', 'mt4', 'ic_markets', 'pepperstone',
+        'xm', 'octafx', 'oanda', 'interactive_brokers'
+      ];
+    }
+
+    function isValidStrategy(strategyId) {
+      return strategyId is string && strategyId.size() <= 32 && strategyId in [
+        'ema_vwap_scalp',
+        'ema_adx_trend',
+        'rsi_bollinger_mr',
+        'donchian_breakout',
+        'vwap_macd_reclaim'
+      ];
+    }
+
+    // ------------------------------------------------------------------
+    // Entity Validation Blueprints (no existing() / diff() inside)
+    // ------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'displayName', 'email', 'theme', 'defaultBroker', 'baseCurrency', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'email', 'theme', 'defaultBroker', 'baseCurrency', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.theme is string && data.theme.size() <= 10 && data.theme in ['dark', 'light']
+        && isValidBroker(data.defaultBroker)
+        && data.baseCurrency is string && data.baseCurrency.size() <= 8 && data.baseCurrency in ['USD', 'USDT', 'EUR', 'GBP']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBotConfig(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'strategyId', 'broker', 'symbols', 'timeframe',
+          'riskPerTradePct', 'rewardToRisk', 'maxDailyLossPct', 'maxDrawdownPct',
+          'maxOpenPositions', 'atrStopMultiplier', 'trailingStopEnabled',
+          'autoTradingEnabled', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'strategyId', 'broker', 'symbols', 'timeframe',
+          'riskPerTradePct', 'rewardToRisk', 'maxDailyLossPct', 'maxDrawdownPct',
+          'maxOpenPositions', 'atrStopMultiplier', 'trailingStopEnabled',
+          'autoTradingEnabled', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidStrategy(data.strategyId)
+        && isValidBroker(data.broker)
+        && data.symbols is list && data.symbols.size() >= 1 && data.symbols.size() <= 10
+        && isValidSymbol(data.symbols[0])
+        && data.timeframe is string && data.timeframe.size() <= 8 && data.timeframe in ['1m', '5m', '15m', '1h', '4h']
+        && data.riskPerTradePct is number && data.riskPerTradePct >= 0.1 && data.riskPerTradePct <= 10
+        && data.rewardToRisk is number && data.rewardToRisk >= 0.5 && data.rewardToRisk <= 10
+        && data.maxDailyLossPct is number && data.maxDailyLossPct >= 0.5 && data.maxDailyLossPct <= 25
+        && data.maxDrawdownPct is number && data.maxDrawdownPct >= 1 && data.maxDrawdownPct <= 50
+        && data.maxOpenPositions is number && data.maxOpenPositions >= 1 && data.maxOpenPositions <= 20
+        && data.atrStopMultiplier is number && data.atrStopMultiplier >= 0.5 && data.atrStopMultiplier <= 6
+        && data.trailingStopEnabled is bool
+        && data.autoTradingEnabled is bool
+        && data.status is string && data.status.size() <= 16 && data.status in ['active', 'paused', 'halted']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTradeRecord(data) {
+      return data.keys().hasAll([
+          'ownerId', 'symbol', 'broker', 'strategyId', 'side', 'status',
+          'quantity', 'entryPrice', 'stopLoss', 'takeProfit',
+          'realizedPnl', 'rMultiple', 'fees', 'openedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'symbol', 'broker', 'strategyId', 'side', 'status',
+          'quantity', 'entryPrice', 'exitPrice', 'stopLoss', 'takeProfit',
+          'realizedPnl', 'rMultiple', 'fees', 'exitReason', 'externalOrderId',
+          'openedAt', 'closedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidSymbol(data.symbol)
+        && isValidBroker(data.broker)
+        && data.strategyId is string && data.strategyId.size() <= 32 && data.strategyId in [
+          'ema_vwap_scalp',
+          'ema_adx_trend',
+          'rsi_bollinger_mr',
+          'donchian_breakout',
+          'vwap_macd_reclaim',
+          'manual'
+        ]
+        && data.side is string && data.side.size() <= 8 && data.side in ['LONG', 'SHORT']
+        && data.status is string && data.status.size() <= 16 && data.status in ['open', 'closed', 'cancelled']
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 100000000
+        && data.entryPrice is number && data.entryPrice > 0 && data.entryPrice <= 100000000
+        && (!('exitPrice' in data) || (data.exitPrice is number && data.exitPrice > 0 && data.exitPrice <= 100000000))
+        && data.stopLoss is number && data.stopLoss > 0 && data.stopLoss <= 100000000
+        && data.takeProfit is number && data.takeProfit > 0 && data.takeProfit <= 100000000
+        && data.realizedPnl is number && data.realizedPnl >= -100000000 && data.realizedPnl <= 100000000
+        && data.rMultiple is number && data.rMultiple >= -100 && data.rMultiple <= 100
+        && data.fees is number && data.fees >= 0 && data.fees <= 10000000
+        && (!('exitReason' in data) || (data.exitReason is string && data.exitReason.size() <= 64))
+        && (!('externalOrderId' in data) || (data.externalOrderId is string && data.externalOrderId.size() <= 80))
+        && data.openedAt is timestamp
+        && (!('closedAt' in data) || data.closedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBrokerProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'broker', 'label', 'executionMode', 'enabled',
+          'maxSlippageBps', 'commissionPct', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'broker', 'label', 'executionMode', 'enabled',
+          'maxSlippageBps', 'commissionPct', 'symbolSuffix', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidBroker(data.broker)
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && data.executionMode is string && data.executionMode.size() <= 16 && data.executionMode in ['paper', 'testnet', 'live']
+        && data.enabled is bool
+        && data.maxSlippageBps is number && data.maxSlippageBps >= 0 && data.maxSlippageBps <= 200
+        && data.commissionPct is number && data.commissionPct >= 0 && data.commissionPct <= 2
+        && (!('symbolSuffix' in data) || (data.symbolSuffix is string && data.symbolSuffix.size() <= 16))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // /users/{userId} — Private Trader Profile (PII isolated to owner)
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'theme', 'defaultBroker', 'baseCurrency', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // /botConfigs/{configId} — Saved Strategy & Risk Presets
+    // ------------------------------------------------------------------
+    match /botConfigs/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(configId)
+        && isValidBotConfig(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(configId)
+        && existing().ownerId == request.auth.uid
+        && isValidBotConfig(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'strategyId', 'broker', 'symbols', 'timeframe',
+          'riskPerTradePct', 'rewardToRisk', 'maxDailyLossPct', 'maxDrawdownPct',
+          'maxOpenPositions', 'atrStopMultiplier', 'trailingStopEnabled',
+          'autoTradingEnabled', 'status', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(configId) && existing().ownerId == request.auth.uid;
+    }
+
+    // ------------------------------------------------------------------
+    // /trades/{tradeId} — Execution Ledger (Terminal State Locked)
+    // ------------------------------------------------------------------
+    match /trades/{tradeId} {
+      allow get: if isSignedIn() && isValidId(tradeId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(tradeId)
+        && isValidTradeRecord(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(tradeId)
+        && existing().ownerId == request.auth.uid
+        && existing().status == 'open'
+        && isValidTradeRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().openedAt == existing().openedAt
+        && incoming().symbol == existing().symbol
+        && incoming().broker == existing().broker
+        && incoming().strategyId == existing().strategyId
+        && incoming().side == existing().side
+        && incoming().quantity == existing().quantity
+        && incoming().entryPrice == existing().entryPrice
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'exitPrice', 'stopLoss', 'takeProfit',
+          'realizedPnl', 'rMultiple', 'fees', 'exitReason',
+          'externalOrderId', 'closedAt', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(tradeId) && existing().ownerId == request.auth.uid;
+    }
+
+    // ------------------------------------------------------------------
+    // /brokerProfiles/{profileId} — Non-Secret Broker Routing Metadata
+    // ------------------------------------------------------------------
+    match /brokerProfiles/{profileId} {
+      allow get: if isSignedIn() && isValidId(profileId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(profileId)
+        && isValidBrokerProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(profileId)
+        && existing().ownerId == request.auth.uid
+        && isValidBrokerProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().broker == existing().broker
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'label', 'executionMode', 'enabled', 'maxSlippageBps',
+          'commissionPct', 'symbolSuffix', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(profileId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

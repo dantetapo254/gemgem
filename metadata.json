@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel Desk",
+  "description": "Automated multi-broker algorithmic trading desk with strategy execution, live risk management, backtesting, and Binance & MetaTrader 5 integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

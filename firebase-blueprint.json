@@ -1,0 +1,315 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private trader profile and workspace preferences owned strictly by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"]
+        },
+        "defaultBroker": {
+          "type": "string",
+          "enum": ["paper", "binance", "bybit", "coinbase", "kraken", "okx", "exness", "deriv", "mt5", "mt4", "ic_markets", "pepperstone", "xm", "octafx", "oanda", "interactive_brokers"]
+        },
+        "baseCurrency": {
+          "type": "string",
+          "enum": ["USD", "USDT", "EUR", "GBP"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "theme", "defaultBroker", "baseCurrency", "createdAt", "updatedAt"]
+    },
+    "BotConfig": {
+      "title": "BotConfig",
+      "description": "Saved algorithmic strategy preset and automated risk management parameters.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "strategyId": {
+          "type": "string",
+          "enum": ["ema_vwap_scalp", "ema_adx_trend", "rsi_bollinger_mr", "donchian_breakout", "vwap_macd_reclaim"]
+        },
+        "broker": {
+          "type": "string",
+          "enum": ["paper", "binance", "bybit", "coinbase", "kraken", "okx", "exness", "deriv", "mt5", "mt4", "ic_markets", "pepperstone", "xm", "octafx", "oanda", "interactive_brokers"]
+        },
+        "symbols": {
+          "type": "array",
+          "description": "Up to 10 symbols monitored by this bot preset."
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["1m", "5m", "15m", "1h", "4h"]
+        },
+        "riskPerTradePct": {
+          "type": "number"
+        },
+        "rewardToRisk": {
+          "type": "number"
+        },
+        "maxDailyLossPct": {
+          "type": "number"
+        },
+        "maxDrawdownPct": {
+          "type": "number"
+        },
+        "maxOpenPositions": {
+          "type": "number"
+        },
+        "atrStopMultiplier": {
+          "type": "number"
+        },
+        "trailingStopEnabled": {
+          "type": "boolean"
+        },
+        "autoTradingEnabled": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "paused", "halted"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "strategyId",
+        "broker",
+        "symbols",
+        "timeframe",
+        "riskPerTradePct",
+        "rewardToRisk",
+        "maxDailyLossPct",
+        "maxDrawdownPct",
+        "maxOpenPositions",
+        "atrStopMultiplier",
+        "trailingStopEnabled",
+        "autoTradingEnabled",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TradeRecord": {
+      "title": "TradeRecord",
+      "description": "Persisted execution ledger entry recorded when a position is closed or opened.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 20,
+          "pattern": "^[A-Z0-9/\\-]+$"
+        },
+        "broker": {
+          "type": "string",
+          "enum": ["paper", "binance", "bybit", "coinbase", "kraken", "okx", "exness", "deriv", "mt5", "mt4", "ic_markets", "pepperstone", "xm", "octafx", "oanda", "interactive_brokers"]
+        },
+        "strategyId": {
+          "type": "string",
+          "enum": ["ema_vwap_scalp", "ema_adx_trend", "rsi_bollinger_mr", "donchian_breakout", "vwap_macd_reclaim", "manual"]
+        },
+        "side": {
+          "type": "string",
+          "enum": ["LONG", "SHORT"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "closed", "cancelled"]
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "exitPrice": {
+          "type": "number"
+        },
+        "stopLoss": {
+          "type": "number"
+        },
+        "takeProfit": {
+          "type": "number"
+        },
+        "realizedPnl": {
+          "type": "number"
+        },
+        "rMultiple": {
+          "type": "number"
+        },
+        "fees": {
+          "type": "number"
+        },
+        "exitReason": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "externalOrderId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "openedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "closedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "broker",
+        "strategyId",
+        "side",
+        "status",
+        "quantity",
+        "entryPrice",
+        "stopLoss",
+        "takeProfit",
+        "realizedPnl",
+        "rMultiple",
+        "fees",
+        "openedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BrokerProfile": {
+      "title": "BrokerProfile",
+      "description": "Non-secret brokerage routing metadata (no API keys or secrets are stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "broker": {
+          "type": "string",
+          "enum": ["paper", "binance", "bybit", "coinbase", "kraken", "okx", "exness", "deriv", "mt5", "mt4", "ic_markets", "pepperstone", "xm", "octafx", "oanda", "interactive_brokers"]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "executionMode": {
+          "type": "string",
+          "enum": ["paper", "testnet", "live"]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "maxSlippageBps": {
+          "type": "number"
+        },
+        "commissionPct": {
+          "type": "number"
+        },
+        "symbolSuffix": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "broker",
+        "label",
+        "executionMode",
+        "enabled",
+        "maxSlippageBps",
+        "commissionPct",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated trader profile and UI preferences (PII isolated to owner)."
+    },
+    "/botConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/BotConfig" },
+      "description": "Saved strategy and automated risk presets scoped strictly to ownerId."
+    },
+    "/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeRecord" },
+      "description": "Persisted execution ledger records scoped strictly to ownerId."
+    },
+    "/brokerProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/BrokerProfile" },
+      "description": "Non-secret brokerage routing metadata scoped strictly to ownerId."
+    }
+  }
+}
