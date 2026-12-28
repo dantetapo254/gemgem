@@ -1,13 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  AuthSessionUser,
-  BrokerId,
-  ManagedAccountSnapshot,
-  ManagedTraderSummary,
-  UserRole,
-} from '../shared/types.ts';
+import type { AuthSessionUser, BrokerId, ManagedTraderSummary, UserRole } from '../shared/types.ts';
 
 interface BiometricCredentialRecord {
   credentialId: string; // base64url
@@ -78,7 +72,6 @@ interface BiometricChallenge {
 
 const STORE_DIR = path.resolve(process.cwd(), 'server-data');
 const STORE_PATH = path.join(STORE_DIR, 'auth-store.json');
-const STORE_BACKUP_PATH = path.join(STORE_DIR, 'auth-store.backup.json');
 const SESSIONS_PATH = path.join(STORE_DIR, 'sessions.json');
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -223,70 +216,28 @@ class AuthManager {
     this.loadSessions();
   }
 
-  private writeJsonAtomic(filePath: string, data: unknown): void {
-    fs.mkdirSync(STORE_DIR, { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-    fs.renameSync(tmpPath, filePath);
-  }
-
-  private tryReadStoreFile(filePath: string): AuthStoreData | null {
-    try {
-      if (!fs.existsSync(filePath)) return null;
-      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as AuthStoreData;
-      if (raw && Array.isArray(raw.accounts)) {
-        return {
-          adminHash: raw.adminHash ?? null,
-          accounts: raw.accounts,
-        };
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
   private loadStore(): void {
-    const primary = this.tryReadStoreFile(STORE_PATH);
-    const backup = this.tryReadStoreFile(STORE_BACKUP_PATH);
-
-    if (primary) {
-      this.store = primary;
-      // Recover any accounts present only in the rolling backup
-      if (backup && backup.accounts.length > primary.accounts.length) {
-        const knownIds = new Set(primary.accounts.map((a) => a.id));
-        let restored = 0;
-        for (const acc of backup.accounts) {
-          if (!knownIds.has(acc.id)) {
-            this.store.accounts.push(acc);
-            restored++;
-          }
-        }
-        if (!this.store.adminHash && backup.adminHash) {
-          this.store.adminHash = backup.adminHash;
-        }
-        if (restored > 0) {
-          this.saveStore();
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')) as AuthStoreData;
+        if (raw && Array.isArray(raw.accounts)) {
+          this.store = {
+            adminHash: raw.adminHash ?? null,
+            accounts: raw.accounts,
+          };
         }
       }
-      return;
+    } catch {
+      this.store = { adminHash: null, accounts: [] };
     }
-
-    if (backup) {
-      this.store = backup;
-      this.saveStore();
-      return;
-    }
-
-    this.store = { adminHash: null, accounts: [] };
   }
 
   private saveStore(): void {
     try {
-      this.writeJsonAtomic(STORE_PATH, this.store);
-      this.writeJsonAtomic(STORE_BACKUP_PATH, this.store);
-    } catch (err) {
-      console.error('[auth] Failed to persist auth store:', err instanceof Error ? err.message : err);
+      fs.mkdirSync(STORE_DIR, { recursive: true });
+      fs.writeFileSync(STORE_PATH, JSON.stringify(this.store, null, 2), { mode: 0o600 });
+    } catch {
+      // Non-fatal in read-only runtimes
     }
   }
 
@@ -308,10 +259,11 @@ class AuthManager {
 
   private saveSessions(): void {
     try {
+      fs.mkdirSync(STORE_DIR, { recursive: true });
       const list = Array.from(this.sessions.values());
-      this.writeJsonAtomic(SESSIONS_PATH, list);
-    } catch (err) {
-      console.error('[auth] Failed to persist sessions:', err instanceof Error ? err.message : err);
+      fs.writeFileSync(SESSIONS_PATH, JSON.stringify(list, null, 2), { mode: 0o600 });
+    } catch {
+      // Non-fatal in read-only runtimes
     }
   }
 
@@ -1102,99 +1054,6 @@ class AuthManager {
     this.store.accounts.splice(idx, 1);
     this.saveStore();
     return true;
-  }
-
-  public exportAccountsSnapshot(): ManagedAccountSnapshot[] {
-    return this.store.accounts.map((a) => ({
-      id: a.id,
-      traderId: a.traderId,
-      displayName: a.displayName,
-      email: a.email,
-      notes: a.notes,
-      assignedBroker: a.assignedBroker,
-      passwordSalt: a.passwordSalt,
-      passwordHash: a.passwordHash,
-      status: a.status,
-      boundDeviceId: a.boundDeviceId,
-      boundDeviceLabel: a.boundDeviceLabel,
-      boundAt: a.boundAt,
-      faceDescriptor: a.faceDescriptor ? [...a.faceDescriptor] : null,
-      faceEnrolledAt: a.faceEnrolledAt,
-      biometricCredential: a.biometricCredential ? { ...a.biometricCredential } : null,
-      createdAt: a.createdAt,
-      lastActiveAt: a.lastActiveAt,
-    }));
-  }
-
-  public importAccountsSnapshot(incoming: ManagedAccountSnapshot[]): {
-    importedCount: number;
-    updatedCount: number;
-    totalCount: number;
-  } {
-    let importedCount = 0;
-    let updatedCount = 0;
-
-    for (const item of incoming) {
-      const existingIdx = this.store.accounts.findIndex(
-        (a) => a.id === item.id || a.traderId === item.traderId.toUpperCase(),
-      );
-      const record: StoredAccount = {
-        id: item.id,
-        traderId: item.traderId.toUpperCase(),
-        displayName: item.displayName.trim().slice(0, 60),
-        email: item.email?.trim().slice(0, 120) || undefined,
-        notes: item.notes.trim().slice(0, 140),
-        assignedBroker: item.assignedBroker,
-        passwordSalt: item.passwordSalt,
-        passwordHash: item.passwordHash,
-        status: item.status,
-        boundDeviceId: item.boundDeviceId,
-        boundDeviceLabel: item.boundDeviceLabel,
-        boundAt: item.boundAt,
-        faceDescriptor:
-          Array.isArray(item.faceDescriptor) && item.faceDescriptor.length === 64
-            ? item.faceDescriptor
-            : null,
-        faceEnrolledAt: item.faceEnrolledAt,
-        biometricCredential: item.biometricCredential ? { ...item.biometricCredential } : null,
-        createdAt: item.createdAt,
-        lastActiveAt: item.lastActiveAt,
-      };
-
-      if (existingIdx === -1) {
-        this.store.accounts.push(record);
-        importedCount++;
-      } else {
-        const current = this.store.accounts[existingIdx];
-        const incomingNewer = (item.lastActiveAt ?? 0) > (current.lastActiveAt ?? 0);
-        // Merge safely without wiping existing enrollments if the incoming record is older
-        this.store.accounts[existingIdx] = {
-          ...current,
-          displayName: incomingNewer ? record.displayName : current.displayName,
-          email: current.email || record.email,
-          notes: current.notes || record.notes,
-          boundDeviceId: current.boundDeviceId || record.boundDeviceId,
-          boundDeviceLabel: current.boundDeviceLabel || record.boundDeviceLabel,
-          boundAt: current.boundAt || record.boundAt,
-          faceDescriptor: current.faceDescriptor || record.faceDescriptor,
-          faceEnrolledAt: current.faceEnrolledAt || record.faceEnrolledAt,
-          biometricCredential: current.biometricCredential || record.biometricCredential,
-          lastActiveAt: Math.max(current.lastActiveAt ?? 0, record.lastActiveAt ?? 0) || null,
-        };
-        updatedCount++;
-      }
-    }
-
-    if (importedCount > 0 || updatedCount > 0) {
-      this.store.accounts.sort((a, b) => b.createdAt - a.createdAt);
-      this.saveStore();
-    }
-
-    return {
-      importedCount,
-      updatedCount,
-      totalCount: this.store.accounts.length,
-    };
   }
 }
 

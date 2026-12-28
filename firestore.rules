@@ -34,10 +34,6 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == ownerId;
     }
 
-    function isAdmin() {
-      return isVerified() && request.auth.token.email == 'tapodee93@gmail.com';
-    }
-
     function isValidSymbol(symbol) {
       return symbol is string && symbol.size() >= 2 && symbol.size() <= 20 && symbol.matches('^[A-Z0-9/\\-]+$');
     }
@@ -183,53 +179,6 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidBiometricMap(cred) {
-      return cred is map
-        && cred.keys().hasAll(['credentialId', 'publicKeySpki', 'signCount', 'deviceId', 'createdAt'])
-        && cred.keys().hasOnly(['credentialId', 'publicKeySpki', 'signCount', 'deviceId', 'createdAt'])
-        && cred.credentialId is string && cred.credentialId.size() >= 8 && cred.credentialId.size() <= 512
-        && cred.publicKeySpki is string && cred.publicKeySpki.size() >= 16 && cred.publicKeySpki.size() <= 2048
-        && cred.signCount is number && cred.signCount >= 0
-        && cred.deviceId is string && cred.deviceId.size() >= 8 && cred.deviceId.size() <= 128
-        && cred.createdAt is number && cred.createdAt > 0;
-    }
-
-    function isValidManagedAccount(data) {
-      return data.keys().hasAll([
-          'ownerId', 'accountId', 'traderId', 'displayName', 'notes',
-          'assignedBroker', 'passwordSalt', 'passwordHash', 'status',
-          'accountCreatedAt', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'ownerId', 'accountId', 'traderId', 'displayName', 'email', 'notes',
-          'assignedBroker', 'passwordSalt', 'passwordHash', 'status',
-          'boundDeviceId', 'boundDeviceLabel', 'boundAt',
-          'faceDescriptor', 'faceEnrolledAt', 'biometricCredential',
-          'accountCreatedAt', 'lastActiveAt', 'createdAt', 'updatedAt'
-        ])
-        && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
-        && isValidId(data.accountId)
-        && data.traderId is string && data.traderId.size() >= 4 && data.traderId.size() <= 32 && data.traderId.matches('^[A-Z0-9\\-]+$')
-        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
-        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
-        && data.notes is string && data.notes.size() <= 140
-        && isValidBroker(data.assignedBroker)
-        && data.passwordSalt is string && data.passwordSalt.size() >= 8 && data.passwordSalt.size() <= 128
-        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 256
-        && data.status is string && data.status.size() <= 16 && data.status in ['active', 'suspended']
-        && (!('boundDeviceId' in data) || (data.boundDeviceId is string && data.boundDeviceId.size() <= 128))
-        && (!('boundDeviceLabel' in data) || (data.boundDeviceLabel is string && data.boundDeviceLabel.size() <= 80))
-        && (!('boundAt' in data) || (data.boundAt is number && data.boundAt >= 0))
-        && (!('faceDescriptor' in data) || (data.faceDescriptor is list && data.faceDescriptor.size() == 64 && data.faceDescriptor[0] is number))
-        && (!('faceEnrolledAt' in data) || (data.faceEnrolledAt is number && data.faceEnrolledAt >= 0))
-        && (!('biometricCredential' in data) || isValidBiometricMap(data.biometricCredential))
-        && data.accountCreatedAt is number && data.accountCreatedAt > 0
-        && (!('lastActiveAt' in data) || (data.lastActiveAt is number && data.lastActiveAt >= 0))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
     // ------------------------------------------------------------------
     // /users/{userId} — Private Trader Profile (PII isolated to owner)
     // ------------------------------------------------------------------
@@ -353,41 +302,6 @@ service cloud.firestore {
         ]);
 
       allow delete: if isVerified() && isValidId(profileId) && existing().ownerId == request.auth.uid;
-    }
-
-    // ------------------------------------------------------------------
-    // /managedAccounts/{accountId} — Admin-Only Durable Account Vault
-    // ------------------------------------------------------------------
-    match /managedAccounts/{accountId} {
-      allow get: if isAdmin() && isValidId(accountId) && existing().ownerId == request.auth.uid;
-      allow list: if isAdmin() && resource.data.ownerId == request.auth.uid;
-
-      allow create: if isAdmin()
-        && isValidId(accountId)
-        && isValidManagedAccount(incoming())
-        && incoming().accountId == accountId
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-
-      allow update: if isAdmin()
-        && isValidId(accountId)
-        && existing().ownerId == request.auth.uid
-        && isValidManagedAccount(incoming())
-        && incoming().ownerId == existing().ownerId
-        && incoming().accountId == existing().accountId
-        && incoming().traderId == existing().traderId
-        && incoming().accountCreatedAt == existing().accountCreatedAt
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'email', 'notes', 'assignedBroker',
-          'passwordSalt', 'passwordHash', 'status',
-          'boundDeviceId', 'boundDeviceLabel', 'boundAt',
-          'faceDescriptor', 'faceEnrolledAt', 'biometricCredential',
-          'lastActiveAt', 'updatedAt'
-        ]);
-
-      allow delete: if isAdmin() && isValidId(accountId) && existing().ownerId == request.auth.uid;
     }
   }
 }

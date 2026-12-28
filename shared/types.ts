@@ -68,34 +68,6 @@ export interface ManagedTraderSummary {
   createdAt: number;
 }
 
-export interface BiometricCredentialSnapshot {
-  credentialId: string;
-  publicKeySpki: string;
-  signCount: number;
-  deviceId: string;
-  createdAt: number;
-}
-
-export interface ManagedAccountSnapshot {
-  id: string;
-  traderId: string;
-  displayName: string;
-  email?: string;
-  notes: string;
-  assignedBroker: BrokerId;
-  passwordSalt: string;
-  passwordHash: string;
-  status: 'active' | 'suspended';
-  boundDeviceId: string | null;
-  boundDeviceLabel: string | null;
-  boundAt: number | null;
-  faceDescriptor: number[] | null;
-  faceEnrolledAt: number | null;
-  biometricCredential: BiometricCredentialSnapshot | null;
-  createdAt: number;
-  lastActiveAt: number | null;
-}
-
 export interface LinkedBrokerAccountSummary {
   id: string;
   broker: BrokerId;

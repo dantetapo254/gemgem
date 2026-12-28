@@ -598,66 +598,6 @@ app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
   res.json({ ok: true, users: authManager.listTraders() });
 });
 
-const accountSnapshotSchema = z.object({
-  id: z.string().regex(/^[a-zA-Z0-9_\-]{3,128}$/),
-  traderId: z.string().min(4).max(32),
-  displayName: z.string().min(1).max(60),
-  email: z.string().max(120).optional(),
-  notes: z.string().max(140).default(''),
-  assignedBroker: brokerSchema.default('paper'),
-  passwordSalt: z.string().min(8).max(128),
-  passwordHash: z.string().min(32).max(256),
-  status: z.enum(['active', 'suspended']).default('active'),
-  boundDeviceId: z.string().max(128).nullable().default(null),
-  boundDeviceLabel: z.string().max(80).nullable().default(null),
-  boundAt: z.number().finite().nullable().default(null),
-  faceDescriptor: z.array(z.number().finite()).length(64).nullable().default(null),
-  faceEnrolledAt: z.number().finite().nullable().default(null),
-  biometricCredential: z
-    .object({
-      credentialId: z.string().min(8).max(512),
-      publicKeySpki: z.string().min(16).max(2048),
-      signCount: z.number().int().min(0),
-      deviceId: z.string().min(8).max(128),
-      createdAt: z.number().finite(),
-    })
-    .nullable()
-    .default(null),
-  createdAt: z.number().finite(),
-  lastActiveAt: z.number().finite().nullable().default(null),
-});
-
-app.get('/api/admin/users/backup', requireAdmin, (_req, res) => {
-  res.json({
-    version: 1,
-    exportedAt: Date.now(),
-    accounts: authManager.exportAccountsSnapshot(),
-  });
-});
-
-app.post('/api/admin/users/restore', requireAdmin, (req, res) => {
-  const parsed = z
-    .object({
-      accounts: z.array(accountSnapshotSchema).max(500),
-    })
-    .safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid account backup file format.' });
-    return;
-  }
-  const result = authManager.importAccountsSnapshot(
-    parsed.data.accounts.map((a) => ({
-      ...a,
-      assignedBroker: a.assignedBroker as BrokerId,
-    })),
-  );
-  res.json({
-    ok: true,
-    ...result,
-    users: authManager.listTraders(),
-  });
-});
-
 // ------------------------------------------------------------------
 // User-Owned Trading Account Connections (Login & Password Only)
 // ------------------------------------------------------------------

@@ -1,13 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Ban,
   Camera,
   Check,
-  Cloud,
-  CloudOff,
   Copy,
-  Download,
   Fingerprint,
   KeyRound,
   LogOut,
@@ -15,32 +11,20 @@ import {
   RefreshCw,
   Smartphone,
   Trash2,
-  Upload,
 } from 'lucide-react';
-import type { ManagedAccountSnapshot, ManagedTraderSummary } from '../../shared/types.ts';
-import {
-  auth,
-  deleteManagedAccountFromCloud,
-  loadManagedAccountsFromCloud,
-  saveManagedAccountToCloud,
-  signInWithGoogle,
-} from '../firebase.ts';
+import type { ManagedTraderSummary } from '../../shared/types.ts';
 import {
   createManagedUser,
   deleteManagedUser,
   fetchManagedUsers,
-  fetchManagedUsersBackup,
   regenerateUserPassword,
   resetUserBiometric,
   resetUserDevice,
   resetUserFace,
-  restoreManagedUsersBackup,
   revokeUserSessions,
   setUserStatus,
 } from '../lib/api.ts';
 import { formatDateTime } from '../lib/format.ts';
-
-const ADMIN_EMAIL = 'tapodee93@gmail.com';
 
 export function AdminView() {
   const [users, setUsers] = useState<ManagedTraderSummary[]>([]);
@@ -59,16 +43,6 @@ export function AdminView() {
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const [fbUser, setFbUser] = useState<User | null>(auth.currentUser);
-  const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
-  const [backupNotice, setBackupNotice] = useState<string | null>(null);
-  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const isCloudAdmin = Boolean(
-    fbUser && fbUser.emailVerified && fbUser.email?.toLowerCase() === ADMIN_EMAIL,
-  );
-
   const refresh = useCallback(async () => {
     try {
       const res = await fetchManagedUsers();
@@ -81,145 +55,11 @@ export function AdminView() {
     }
   }, []);
 
-  const syncAllToCloud = useCallback(
-    async (userOverride?: User | null) => {
-      const targetUser = userOverride ?? fbUser;
-      if (!targetUser || !targetUser.emailVerified || targetUser.email?.toLowerCase() !== ADMIN_EMAIL) {
-        return;
-      }
-      setCloudStatus('syncing');
-      try {
-        const localBackup = await fetchManagedUsersBackup();
-        await Promise.all(
-          localBackup.accounts.map((acc) => saveManagedAccountToCloud(targetUser.uid, acc)),
-        );
-        setLastSyncedAt(Date.now());
-        setCloudStatus('synced');
-      } catch {
-        setCloudStatus('error');
-      }
-    },
-    [fbUser],
-  );
-
-  const reconcileCloudAndServer = useCallback(async (user: User) => {
-    if (!user.emailVerified || user.email?.toLowerCase() !== ADMIN_EMAIL) return;
-    setCloudStatus('syncing');
-    try {
-      const [cloudAccounts, localBackup] = await Promise.all([
-        loadManagedAccountsFromCloud(user.uid),
-        fetchManagedUsersBackup(),
-      ]);
-
-      const localIds = new Set(localBackup.accounts.map((a) => a.id));
-      const missingLocally = cloudAccounts.filter((c) => !localIds.has(c.id));
-
-      let currentAccounts: ManagedAccountSnapshot[] = localBackup.accounts;
-      if (missingLocally.length > 0) {
-        const restored = await restoreManagedUsersBackup(cloudAccounts);
-        setUsers(restored.users);
-        setBackupNotice(
-          `Restored ${restored.importedCount} saved account${restored.importedCount === 1 ? '' : 's'} from cloud backup.`,
-        );
-        const updatedBackup = await fetchManagedUsersBackup();
-        currentAccounts = updatedBackup.accounts;
-      }
-
-      const cloudIds = new Set(cloudAccounts.map((c) => c.id));
-      const toUpload = currentAccounts.filter((a) => !cloudIds.has(a.id));
-      if (toUpload.length > 0) {
-        await Promise.all(toUpload.map((acc) => saveManagedAccountToCloud(user.uid, acc)));
-      }
-
-      setLastSyncedAt(Date.now());
-      setCloudStatus('synced');
-    } catch {
-      setCloudStatus('error');
-    }
-  }, []);
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFbUser(user);
-      if (user && user.emailVerified && user.email?.toLowerCase() === ADMIN_EMAIL) {
-        void reconcileCloudAndServer(user);
-      }
-    });
-    return () => unsub();
-  }, [reconcileCloudAndServer]);
-
   useEffect(() => {
     void refresh();
     const timer = setInterval(() => void refresh(), 6000);
     return () => clearInterval(timer);
   }, [refresh]);
-
-  const handleEnableCloudSync = async () => {
-    setError(null);
-    setBackupNotice(null);
-    try {
-      const user = await signInWithGoogle();
-      if (user) {
-        if (!user.emailVerified || user.email?.toLowerCase() !== ADMIN_EMAIL) {
-          setError(`Sign in with ${ADMIN_EMAIL} to enable cloud account backups.`);
-          return;
-        }
-        setFbUser(user);
-        await reconcileCloudAndServer(user);
-        await syncAllToCloud(user);
-        setBackupNotice('Cloud backup connected. Generated accounts are saved automatically.');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to connect Google cloud backup.');
-    }
-  };
-
-  const handleExportBackup = async () => {
-    setError(null);
-    try {
-      const backup = await fetchManagedUsersBackup();
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const stamp = new Date().toISOString().slice(0, 10);
-      a.href = url;
-      a.download = `kestrel-accounts-backup-${stamp}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setBackupNotice(`Exported ${backup.accounts.length} account${backup.accounts.length === 1 ? '' : 's'} to JSON backup.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to export backup.');
-    }
-  };
-
-  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setError(null);
-    setBackupNotice(null);
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as { accounts?: ManagedAccountSnapshot[] } | ManagedAccountSnapshot[];
-      const accounts = Array.isArray(parsed) ? parsed : parsed.accounts;
-      if (!Array.isArray(accounts) || accounts.length === 0) {
-        setError('Backup file contains no accounts to restore.');
-        return;
-      }
-      const res = await restoreManagedUsersBackup(accounts);
-      setUsers(res.users);
-      setBackupNotice(
-        `Restored ${res.importedCount} new and merged ${res.updatedCount} existing account${res.updatedCount === 1 ? '' : 's'}.`,
-      );
-      if (isCloudAdmin) {
-        await syncAllToCloud();
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to restore account backup.');
-    }
-  };
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -241,9 +81,6 @@ export function AdminView() {
       setDisplayName('');
       setEmail('');
       setNotes('');
-      if (isCloudAdmin) {
-        void syncAllToCloud();
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to generate credentials.');
     } finally {
@@ -270,23 +107,8 @@ export function AdminView() {
         password: res.generatedPassword,
       });
       await refresh();
-      if (isCloudAdmin) {
-        void syncAllToCloud();
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to regenerate password.');
-    }
-  };
-
-  const handleDeleteUser = async (id: string) => {
-    try {
-      const r = await deleteManagedUser(id);
-      setUsers(r.users);
-      if (isCloudAdmin) {
-        void deleteManagedAccountFromCloud(id).catch(() => setCloudStatus('error'));
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete account.');
     }
   };
 
@@ -449,10 +271,6 @@ export function AdminView() {
           </div>
         )}
 
-        {backupNotice && (
-          <p className="text-xs text-emerald-600 dark:text-emerald-400">{backupNotice}</p>
-        )}
-
         {error && (
           <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
         )}
@@ -460,88 +278,23 @@ export function AdminView() {
 
       {/* Active Users & Device Bindings Table */}
       <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Active Users &amp; Device Bindings
-              </h3>
-              {isCloudAdmin ? (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                  <Cloud className="w-3.5 h-3.5" />
-                  {cloudStatus === 'syncing'
-                    ? 'Syncing...'
-                    : cloudStatus === 'error'
-                      ? 'Sync Error'
-                      : lastSyncedAt
-                        ? 'Cloud Saved'
-                        : 'Cloud Ready'}
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                  <CloudOff className="w-3.5 h-3.5" />
-                  Server File Only
-                </span>
-              )}
-            </div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Active Users & Device Bindings
+            </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Generated accounts save with atomic disk backups and optional cloud sync so data is not lost across restarts.
+              Monitor live sessions, reset bound devices, reset face templates, or revoke access immediately.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!isCloudAdmin ? (
-              <button
-                type="button"
-                onClick={() => void handleEnableCloudSync()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
-              >
-                <Cloud className="w-3.5 h-3.5" />
-                Enable Cloud Save
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void syncAllToCloud()}
-                disabled={cloudStatus === 'syncing'}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 cursor-pointer disabled:opacity-50"
-              >
-                <Cloud className="w-3.5 h-3.5" />
-                Sync Now
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void handleExportBackup()}
-              disabled={users.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/json,.json"
-              onChange={(e) => void handleImportBackup(e)}
-              className="hidden"
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Restore
-            </button>
-            <button
-              type="button"
-              onClick={() => void refresh()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Refresh
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
         </div>
 
         {loading && users.length === 0 ? (
@@ -626,12 +379,7 @@ export function AdminView() {
                         <button
                           type="button"
                           title="Reset device binding"
-                          onClick={() =>
-                            void resetUserDevice(u.id).then((r) => {
-                              setUsers(r.users);
-                              if (isCloudAdmin) void syncAllToCloud();
-                            })
-                          }
+                          onClick={() => void resetUserDevice(u.id).then((r) => setUsers(r.users))}
                           className="p-1.5 rounded-md text-slate-500 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
                           <Smartphone className="w-3.5 h-3.5" />
@@ -639,12 +387,7 @@ export function AdminView() {
                         <button
                           type="button"
                           title="Reset face enrollment"
-                          onClick={() =>
-                            void resetUserFace(u.id).then((r) => {
-                              setUsers(r.users);
-                              if (isCloudAdmin) void syncAllToCloud();
-                            })
-                          }
+                          onClick={() => void resetUserFace(u.id).then((r) => setUsers(r.users))}
                           className="p-1.5 rounded-md text-slate-500 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
                           <Camera className="w-3.5 h-3.5" />
@@ -652,12 +395,7 @@ export function AdminView() {
                         <button
                           type="button"
                           title="Reset biometric binding"
-                          onClick={() =>
-                            void resetUserBiometric(u.id).then((r) => {
-                              setUsers(r.users);
-                              if (isCloudAdmin) void syncAllToCloud();
-                            })
-                          }
+                          onClick={() => void resetUserBiometric(u.id).then((r) => setUsers(r.users))}
                           className="p-1.5 rounded-md text-slate-500 hover:text-amber-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
                           <Fingerprint className="w-3.5 h-3.5" />
@@ -674,10 +412,9 @@ export function AdminView() {
                           type="button"
                           title={u.status === 'active' ? 'Suspend account' : 'Reactivate account'}
                           onClick={() =>
-                            void setUserStatus(u.id, u.status === 'active' ? 'suspended' : 'active').then((r) => {
-                              setUsers(r.users);
-                              if (isCloudAdmin) void syncAllToCloud();
-                            })
+                            void setUserStatus(u.id, u.status === 'active' ? 'suspended' : 'active').then((r) =>
+                              setUsers(r.users),
+                            )
                           }
                           className="p-1.5 rounded-md text-slate-500 hover:text-rose-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
@@ -686,7 +423,7 @@ export function AdminView() {
                         <button
                           type="button"
                           title="Delete account"
-                          onClick={() => void handleDeleteUser(u.id)}
+                          onClick={() => void deleteManagedUser(u.id).then((r) => setUsers(r.users))}
                           className="p-1.5 rounded-md text-slate-500 hover:text-rose-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />

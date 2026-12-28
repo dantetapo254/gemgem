@@ -208,29 +208,6 @@ export function deleteManagedUser(id: string): Promise<{ ok: boolean; users: Man
   return requestJson(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
-export function fetchManagedUsersBackup(): Promise<{
-  version: number;
-  exportedAt: number;
-  accounts: import('../../shared/types.ts').ManagedAccountSnapshot[];
-}> {
-  return requestJson('/api/admin/users/backup');
-}
-
-export function restoreManagedUsersBackup(
-  accounts: import('../../shared/types.ts').ManagedAccountSnapshot[],
-): Promise<{
-  ok: boolean;
-  importedCount: number;
-  updatedCount: number;
-  totalCount: number;
-  users: ManagedTraderSummary[];
-}> {
-  return requestJson('/api/admin/users/restore', {
-    method: 'POST',
-    body: JSON.stringify({ accounts }),
-  });
-}
-
 // ------------------------------------------------------------------
 // Protected Trading Desk APIs
 // ------------------------------------------------------------------
