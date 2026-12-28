@@ -59,11 +59,16 @@ export function PWAInstallButton({ compact = false, fullWidth = false }: PWAInst
                 <li>Launch <strong>Kestrel</strong> directly from your home screen as a standalone app.</li>
               </ol>
             ) : (
-              <ol className="text-xs text-slate-600 dark:text-slate-300 space-y-2 list-decimal list-inside leading-relaxed">
-                <li>Open your browser&apos;s address bar or menu (Chrome, Edge, Brave, or Safari).</li>
-                <li>Click <strong>Install Kestrel Desk</strong> (or <strong>Apps &gt; Install this site as an app</strong>).</li>
-                <li>The app installs locally for desktop or mobile with standalone launch and offline shell support.</li>
-              </ol>
+              <div className="space-y-3">
+                <ol className="text-xs text-slate-600 dark:text-slate-300 space-y-2 list-decimal list-inside leading-relaxed">
+                  <li>Open this link in <strong>Chrome</strong> on Android (or desktop Chrome/Edge).</li>
+                  <li>Tap the menu (<strong>⋮</strong>) and choose <strong>Install app</strong> / <strong>Add to Home screen</strong>.</li>
+                  <li>Kestrel Desk installs as a full-screen standalone app with its own icon.</li>
+                </ol>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-200 dark:border-slate-800 pt-2.5 leading-relaxed">
+                  Need a signed <strong>.apk</strong> file for sideloading? Paste your published app URL into <strong>PWABuilder.com</strong> or Android Bubblewrap to package this web app into a downloadable APK.
+                </p>
+              </div>
             )}
             <button
               type="button"

@@ -340,6 +340,126 @@ export function StrategiesView({
             </div>
           )}
 
+          {state.activeStrategy === 'dual_side_hedge' && (
+            <div className="space-y-5">
+              <label className="flex items-center justify-between gap-4 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 cursor-pointer">
+                <div>
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Auto-Open Both Legs (Long + Short)
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    When enabled, opens paired Long and Short positions immediately. When off, hedges only after adverse ATR movement.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={state.strategyParams.dual_side_hedge.autoOpenBoth}
+                  onChange={(e) =>
+                    onUpdateStrategy({ params: { dual_side_hedge: { autoOpenBoth: e.target.checked } } })
+                  }
+                  className="w-4 h-4 accent-blue-600 shrink-0 cursor-pointer"
+                />
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                <SliderField
+                  label="Hedge Trigger Distance"
+                  value={state.strategyParams.dual_side_hedge.hedgeTriggerAtr}
+                  min={0.3}
+                  max={3.0}
+                  step={0.1}
+                  unit="ATR"
+                  onChange={(v) => onUpdateStrategy({ params: { dual_side_hedge: { hedgeTriggerAtr: v } } })}
+                />
+                <SliderField
+                  label="Hedge Lot Ratio"
+                  value={state.strategyParams.dual_side_hedge.hedgeLotRatio}
+                  min={0.25}
+                  max={1.5}
+                  step={0.05}
+                  unit="×"
+                  onChange={(v) => onUpdateStrategy({ params: { dual_side_hedge: { hedgeLotRatio: v } } })}
+                />
+                <SliderField
+                  label="Leg Stop Loss"
+                  value={state.strategyParams.dual_side_hedge.stopLossAtr}
+                  min={0.8}
+                  max={6.0}
+                  step={0.1}
+                  unit="ATR"
+                  onChange={(v) => onUpdateStrategy({ params: { dual_side_hedge: { stopLossAtr: v } } })}
+                />
+                <SliderField
+                  label="Leg Take Profit"
+                  value={state.strategyParams.dual_side_hedge.takeProfitAtr}
+                  min={0.6}
+                  max={5.0}
+                  step={0.1}
+                  unit="ATR"
+                  onChange={(v) => onUpdateStrategy({ params: { dual_side_hedge: { takeProfitAtr: v } } })}
+                />
+              </div>
+            </div>
+          )}
+
+          {state.activeStrategy === 'scalp_hedge' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+              <SliderField
+                label="Fast Scalp EMA"
+                value={state.strategyParams.scalp_hedge.fastEma}
+                min={3}
+                max={14}
+                step={1}
+                unit="bars"
+                onChange={(v) => onUpdateStrategy({ params: { scalp_hedge: { fastEma: v } } })}
+              />
+              <SliderField
+                label="Slow Scalp EMA"
+                value={state.strategyParams.scalp_hedge.slowEma}
+                min={8}
+                max={30}
+                step={1}
+                unit="bars"
+                onChange={(v) => onUpdateStrategy({ params: { scalp_hedge: { slowEma: v } } })}
+              />
+              <SliderField
+                label="Recovery Zone Width"
+                value={state.strategyParams.scalp_hedge.zoneAtr}
+                min={0.3}
+                max={3.0}
+                step={0.1}
+                unit="ATR"
+                onChange={(v) => onUpdateStrategy({ params: { scalp_hedge: { zoneAtr: v } } })}
+              />
+              <SliderField
+                label="Recovery Multiplier"
+                value={state.strategyParams.scalp_hedge.recoveryMultiplier}
+                min={1.0}
+                max={2.0}
+                step={0.05}
+                unit="×"
+                onChange={(v) => onUpdateStrategy({ params: { scalp_hedge: { recoveryMultiplier: v } } })}
+              />
+              <SliderField
+                label="Basket Profit Target"
+                value={state.strategyParams.scalp_hedge.basketTargetPct}
+                min={0.1}
+                max={3.0}
+                step={0.05}
+                unit="%"
+                onChange={(v) => onUpdateStrategy({ params: { scalp_hedge: { basketTargetPct: v } } })}
+              />
+              <SliderField
+                label="Max Recovery Layers"
+                value={state.strategyParams.scalp_hedge.maxLayers}
+                min={2}
+                max={6}
+                step={1}
+                unit="legs"
+                onChange={(v) => onUpdateStrategy({ params: { scalp_hedge: { maxLayers: v } } })}
+              />
+            </div>
+          )}
+
           {/* Execution Rules */}
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300">Entry & Exit Logic</h4>

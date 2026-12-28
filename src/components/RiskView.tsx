@@ -5,6 +5,7 @@ import { formatCurrency } from '../lib/format.ts';
 
 interface RiskViewProps {
   state: BotStatePayload;
+  isAdmin?: boolean;
   busyAction: string | null;
   onUpdateRisk: (patch: Partial<RiskConfig>) => void;
   onResetHalt: () => void;
@@ -14,6 +15,7 @@ interface RiskViewProps {
 
 export function RiskView({
   state,
+  isAdmin = false,
   busyAction,
   onUpdateRisk,
   onResetHalt,
@@ -124,6 +126,24 @@ export function RiskView({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             <RiskSlider
+              label="Fixed Lot Size"
+              value={risk.fixedLotSize ?? 0.1}
+              min={0.01}
+              max={10}
+              step={0.01}
+              suffix="lots"
+              onChange={(v) => onUpdateRisk({ fixedLotSize: v })}
+            />
+            <RiskSlider
+              label="Scalp Profit Exit"
+              value={risk.scalpTargetUsd ?? 2}
+              min={0.5}
+              max={100}
+              step={0.5}
+              suffix="$"
+              onChange={(v) => onUpdateRisk({ scalpTargetUsd: v })}
+            />
+            <RiskSlider
               label="Risk per Trade"
               value={risk.riskPerTradePct}
               min={0.2}
@@ -172,7 +192,7 @@ export function RiskView({
               label="Max Open Positions"
               value={risk.maxOpenPositions}
               min={1}
-              max={10}
+              max={20}
               step={1}
               suffix=""
               onChange={(v) => onUpdateRisk({ maxOpenPositions: v })}
@@ -198,6 +218,23 @@ export function RiskView({
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <label className="flex items-center justify-between gap-4 cursor-pointer">
+              <div>
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  Fast scalping profit exit &amp; re-entry
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Closes profitable scalp trades immediately at your dollar target and opens the next qualifying setup right away.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={risk.scalpFastExitEnabled ?? true}
+                onChange={(e) => onUpdateRisk({ scalpFastExitEnabled: e.target.checked })}
+                className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+              />
+            </label>
+
             <label className="flex items-center justify-between gap-4 cursor-pointer">
               <div>
                 <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -328,31 +365,33 @@ export function RiskView({
               )}
             </div>
 
-            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-400 block">
-                Reset Paper Desk Balance ($)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="number"
-                  min={1000}
-                  max={10000000}
-                  step={1000}
-                  value={resetBalance}
-                  onChange={(e) => setResetBalance(Math.max(1000, Number(e.target.value) || 25000))}
-                  className="flex-1 min-w-0 px-3 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-                />
-                <button
-                  type="button"
-                  onClick={() => onResetAccount(resetBalance)}
-                  disabled={busyAction === 'reset-account'}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Reset Desk
-                </button>
+            {isAdmin && (
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400 block">
+                  Reset Paper Desk Balance ($)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    min={1000}
+                    max={10000000}
+                    step={1000}
+                    value={resetBalance}
+                    onChange={(e) => setResetBalance(Math.max(1000, Number(e.target.value) || 25000))}
+                    className="flex-1 min-w-0 px-3 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onResetAccount(resetBalance)}
+                    disabled={busyAction === 'reset-account'}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Reset Desk
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
       </div>

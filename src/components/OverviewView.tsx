@@ -1,28 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ComposedChart,
-  Line,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import { ArrowDownRight, ArrowUpRight, KeyRound, RefreshCw, ShieldAlert } from 'lucide-react';
-import type { BotStatePayload, Candle, FeedSource, Timeframe } from '../../shared/types.ts';
-import { calcEMA, calcSMA, calcStdDev } from '../../shared/strategies.ts';
-import { fetchCandles } from '../lib/api.ts';
+  ArrowDownRight,
+  ArrowUpRight,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  ShieldAlert,
+  X,
+  Zap,
+} from 'lucide-react';
+import type { BotStatePayload, RiskConfig, Timeframe } from '../../shared/types.ts';
+import { getInstrument, roundTo } from '../../shared/types.ts';
 import {
   brokerLabel,
-  feedLabel,
   formatCurrency,
   formatPct,
   formatPrice,
-  formatShortTime,
-  formatTime,
   strategyLabel,
 } from '../lib/format.ts';
 
@@ -30,753 +24,602 @@ interface OverviewViewProps {
   state: BotStatePayload;
   isDark: boolean;
   busyAction: string | null;
-  onManualOrder: (symbol: string, side: 'LONG' | 'SHORT') => void;
+  onToggleBot: () => void;
+  onManualOrder: (
+    symbol: string,
+    side: 'LONG' | 'SHORT',
+    options?: { quantity?: number; riskPct?: number; stopLoss?: number; takeProfit?: number },
+  ) => void;
   onClosePosition: (id: string) => void;
   onFlattenAll: () => void;
   onResetHalt: () => void;
   onChangeTimeframe: (tf: Timeframe) => void;
   onOpenConnect: () => void;
+  onReconfigureBroker: () => void;
+  onUpdateRisk?: (patch: Partial<RiskConfig>) => void;
 }
 
-const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h'];
+const LOT_PRESETS = [0.01, 0.05, 0.1, 0.5, 1.0];
+
+function displayLotSize(symbol: string, quantity: number, explicitLot?: number): string {
+  if (typeof explicitLot === 'number' && Number.isFinite(explicitLot) && explicitLot > 0) {
+    return explicitLot.toFixed(2);
+  }
+  const spec = getInstrument(symbol);
+  if (spec?.assetClass === 'forex') return Math.max(0.01, quantity / 100_000).toFixed(2);
+  if (spec?.assetClass === 'metal') return Math.max(0.01, quantity / 100).toFixed(2);
+  return Math.max(0.01, quantity).toFixed(2);
+}
 
 export function OverviewView({
   state,
-  isDark,
   busyAction,
+  onToggleBot,
   onManualOrder,
   onClosePosition,
   onFlattenAll,
   onResetHalt,
-  onChangeTimeframe,
   onOpenConnect,
+  onUpdateRisk,
 }: OverviewViewProps) {
-  const [selectedSymbol, setSelectedSymbol] = useState<string>(state.watchlist[0] || 'BTCUSDT');
-  const [candles, setCandles] = useState<Candle[]>([]);
-  const [feedSource, setFeedSource] = useState<FeedSource>('market_sim');
-  const [loadingChart, setLoadingChart] = useState(true);
+  const { risk, positions, signals, quotes, status, account, activeBroker, activeStrategy } = state;
+
+  const [quickSymbol, setQuickSymbol] = useState<string>(state.watchlist[0] || 'BTCUSDT');
+  const [lotDraft, setLotDraft] = useState<string>((risk.fixedLotSize ?? 0.1).toFixed(2));
+  const [targetDraft, setTargetDraft] = useState<string>((risk.scalpTargetUsd ?? 2).toFixed(2));
 
   useEffect(() => {
-    if (!state.watchlist.includes(selectedSymbol) && state.watchlist.length > 0) {
-      setSelectedSymbol(state.watchlist[0]);
+    if (!state.watchlist.includes(quickSymbol) && state.watchlist.length > 0) {
+      setQuickSymbol(state.watchlist[0]);
     }
-  }, [state.watchlist, selectedSymbol]);
+  }, [state.watchlist, quickSymbol]);
 
   useEffect(() => {
-    let active = true;
-    const load = async () => {
-      try {
-        const res = await fetchCandles(selectedSymbol, state.timeframe, 120);
-        if (!active) return;
-        setCandles(res.candles);
-        setFeedSource(res.source);
-      } catch {
-        // Keep last valid series on transient failure
-      } finally {
-        if (active) setLoadingChart(false);
-      }
-    };
-    setLoadingChart(true);
-    void load();
-    const timer = setInterval(() => void load(), 10_000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [selectedSymbol, state.timeframe]);
+    setLotDraft((risk.fixedLotSize ?? 0.1).toFixed(2));
+  }, [risk.fixedLotSize]);
 
-  const activeQuote = state.quotes.find((q) => q.symbol === selectedSymbol);
-  const activePos = state.positions.find((p) => p.symbol === selectedSymbol);
-  const activeSignal = state.signals.find((s) => s.symbol === selectedSymbol);
+  useEffect(() => {
+    setTargetDraft((risk.scalpTargetUsd ?? 2).toFixed(2));
+  }, [risk.scalpTargetUsd]);
 
-  const chartData = useMemo(() => {
-    if (candles.length === 0) return [];
-    const closes = candles.map((c) => c.close);
-    const emaFast = calcEMA(closes, state.strategyParams.ema_adx_trend.fastEma);
-    const emaSlow = calcEMA(closes, state.strategyParams.ema_adx_trend.slowEma);
-    const bbMid = calcSMA(closes, state.strategyParams.rsi_bollinger_mr.bbPeriod);
-    const bbStd = calcStdDev(closes, state.strategyParams.rsi_bollinger_mr.bbPeriod);
+  const quoteMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const q of quotes) map.set(q.symbol, q.price);
+    return map;
+  }, [quotes]);
 
-    return candles.slice(-72).map((c, idx, arr) => {
-      const fullIdx = candles.length - arr.length + idx;
-      return {
-        label: formatShortTime(c.time),
-        close: c.close,
-        fast: Number.isFinite(emaFast[fullIdx]) ? emaFast[fullIdx] : null,
-        slow: Number.isFinite(emaSlow[fullIdx]) ? emaSlow[fullIdx] : null,
-        bbUpper:
-          Number.isFinite(bbMid[fullIdx]) && Number.isFinite(bbStd[fullIdx])
-            ? bbMid[fullIdx] + bbStd[fullIdx] * state.strategyParams.rsi_bollinger_mr.bbStdDev
-            : null,
-        bbLower:
-          Number.isFinite(bbMid[fullIdx]) && Number.isFinite(bbStd[fullIdx])
-            ? bbMid[fullIdx] - bbStd[fullIdx] * state.strategyParams.rsi_bollinger_mr.bbStdDev
-            : null,
-      };
+  const sortedSignals = useMemo(() => {
+    return [...signals].sort((a, b) => {
+      const aActive = a.direction === 'HOLD' ? 0 : 1;
+      const bActive = b.direction === 'HOLD' ? 0 : 1;
+      if (aActive !== bActive) return bActive - aActive;
+      return b.strength - a.strength;
     });
-  }, [candles, state.strategyParams]);
+  }, [signals]);
 
-  const priceDomain = useMemo<[number, number]>(() => {
-    if (chartData.length === 0) return [0, 1];
-    const vals: number[] = [];
-    for (const d of chartData) {
-      vals.push(d.close);
-      if (d.fast) vals.push(d.fast);
-      if (d.slow) vals.push(d.slow);
-    }
-    if (activePos) {
-      vals.push(activePos.stopLoss, activePos.takeProfit);
-    }
-    const min = Math.min(...vals);
-    const max = Math.max(...vals);
-    const pad = Math.max((max - min) * 0.12, max * 0.002);
-    return [min - pad, max + pad];
-  }, [chartData, activePos]);
+  const totalFloatingPnl = useMemo(
+    () => positions.reduce((sum, p) => sum + p.unrealizedPnl, 0),
+    [positions],
+  );
 
-  const gridStroke = isDark ? '#1E293B' : '#E2E8F0';
-  const axisTick = isDark ? '#94A3B8' : '#64748B';
-  const tooltipBg = isDark ? '#0F172A' : '#FFFFFF';
-  const tooltipBorder = isDark ? '#334155' : '#CBD5E1';
+  const activeSignalsCount = useMemo(
+    () => signals.filter((s) => s.direction !== 'HOLD').length,
+    [signals],
+  );
 
-  const account = state.account;
-  const closedTradesCount = state.trades.length;
-  const winCount = state.trades.filter((t) => t.realizedPnl > 0).length;
-  const winRate = closedTradesCount > 0 ? (winCount / closedTradesCount) * 100 : null;
+  const commitLotSize = (next: number) => {
+    const clamped = roundTo(Math.min(Math.max(next, 0.01), 10), 2);
+    setLotDraft(clamped.toFixed(2));
+    onUpdateRisk?.({ fixedLotSize: clamped });
+  };
+
+  const commitMaxPositions = (next: number) => {
+    const clamped = Math.min(Math.max(Math.round(next), 1), 20);
+    onUpdateRisk?.({ maxOpenPositions: clamped });
+  };
+
+  const commitScalpTarget = (next: number) => {
+    const clamped = roundTo(Math.min(Math.max(next, 0.1), 500), 2);
+    setTargetDraft(clamped.toFixed(2));
+    onUpdateRisk?.({ scalpTargetUsd: clamped });
+  };
+
+  const isRunning = status === 'running';
+  const isHalted = status === 'halted' || Boolean(account.haltReason);
+  const currentLot = risk.fixedLotSize ?? 0.1;
+  const maxPos = risk.maxOpenPositions ?? 6;
+  const fastExitOn = risk.scalpFastExitEnabled ?? true;
 
   return (
-    <div className="space-y-6">
-      {/* Risk Halt Banner (only when circuit breaker triggered) */}
-      {account.haltReason && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200">
-          <div className="flex items-start gap-3">
-            <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-            <div className="text-sm">
-              <p className="font-semibold">Automated Risk Circuit Breaker Active</p>
-              <p className="text-amber-700 dark:text-amber-300 mt-0.5">{account.haltReason}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onResetHalt}
-            disabled={busyAction === 'reset-halt'}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-          >
-            Clear Halt & Reset Daily Baseline
-          </button>
-        </div>
-      )}
-
-      {/* Trading Account Required Banner */}
-      {(!state.activeTradingAccount || state.activeTradingAccount.needsReconnect) && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl border border-blue-500/40 bg-blue-600/5 text-slate-900 dark:text-slate-100">
-          <div className="flex items-start gap-3">
-            <KeyRound className="w-5 h-5 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
-            <div className="text-sm">
-              <p className="font-semibold">
-                {state.activeTradingAccount?.needsReconnect
-                  ? 'Re-enter Trading Account Password'
-                  : 'Connect a Trading Account to Use the Bot'}
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                {state.activeTradingAccount?.needsReconnect
-                  ? `Re-enter your password for ${brokerLabel(state.activeTradingAccount.broker)} (${state.activeTradingAccount.loginMasked}) to resume automated trading.`
-                  : 'Add your Exness, Deriv, MetaTrader, or exchange account using only your login and password.'}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenConnect}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {state.activeTradingAccount?.needsReconnect ? 'Reconnect Account' : 'Connect Account'}
-          </button>
-        </div>
-      )}
-
-      {/* Primary KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Account Equity</p>
-          <p className="mt-2 text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {formatCurrency(account.equity)}
-          </p>
-          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {state.activeTradingAccount
-              ? `${brokerLabel(state.activeTradingAccount.broker)} · ${state.activeTradingAccount.loginMasked}`
-              : 'No account connected'}
-          </p>
-        </div>
-
-        <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Session Daily P&L</p>
-          <p
-            className={`mt-2 text-2xl font-semibold font-mono tabular-nums ${
-              account.dailyPnl >= 0
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : 'text-rose-600 dark:text-rose-400'
-            }`}
-          >
-            {formatCurrency(account.dailyPnl, true)}
-          </p>
-          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {formatPct(account.dailyPnlPct)} · Limit -{state.risk.maxDailyLossPct.toFixed(1)}%
-          </p>
-        </div>
-
-        <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Open Exposure & Risk</p>
-          <p className="mt-2 text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {account.openRiskPct.toFixed(2)}%
-          </p>
-          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {state.positions.length}/{state.risk.maxOpenPositions} positions · {formatCurrency(account.openExposureUsd)}
-          </p>
-        </div>
-
-        <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Drawdown & Win Rate</p>
-          <p className="mt-2 text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {account.currentDrawdownPct.toFixed(2)}%
-          </p>
-          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            Max {state.risk.maxDrawdownPct.toFixed(1)}% · Win rate {winRate !== null ? `${winRate.toFixed(0)}%` : '—'}
-          </p>
-        </div>
-      </div>
-
-      {/* Main Chart & Signal Side Panel */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
-        <div className="xl:col-span-8 flex flex-col p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-            <div className="space-y-1">
-              <div className="flex items-center gap-3 flex-wrap">
-                <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
-                  {selectedSymbol}
+    <div className="space-y-5">
+      {/* Compact Bot Control & Sizing Strip */}
+      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800/80">
+          <div className="flex items-center gap-3 min-w-0">
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                isHalted
+                  ? 'bg-rose-500'
+                  : isRunning
+                    ? 'bg-emerald-500 animate-pulse'
+                    : 'bg-slate-400 dark:bg-slate-600'
+              }`}
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {isHalted ? 'Bot Halted' : isRunning ? 'Bot Running' : 'Bot Paused'}
                 </h2>
-                {activeQuote && (
-                  <span className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                    {formatPrice(activeQuote.price, selectedSymbol)}
-                  </span>
-                )}
-                {activeQuote && (
-                  <span
-                    className={`inline-flex items-center gap-0.5 text-xs font-medium font-mono tabular-nums ${
-                      activeQuote.change24hPct >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-rose-600 dark:text-rose-400'
-                    }`}
-                  >
-                    {activeQuote.change24hPct >= 0 ? (
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    ) : (
-                      <ArrowDownRight className="w-3.5 h-3.5" />
-                    )}
-                    {formatPct(activeQuote.change24hPct)}
-                  </span>
-                )}
+                <span className="text-xs text-slate-400 dark:text-slate-500">·</span>
+                <button
+                  type="button"
+                  onClick={onOpenConnect}
+                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer truncate"
+                >
+                  {brokerLabel(activeBroker)}
+                </button>
+                <span className="text-xs text-slate-400 dark:text-slate-500 hidden sm:inline">·</span>
+                <span className="text-xs text-slate-500 dark:text-slate-400 hidden sm:inline truncate">
+                  {strategyLabel(activeStrategy)}
+                </span>
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {strategyLabel(state.activeStrategy)} · {state.timeframe} · {feedLabel(feedSource)}
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                Equity {formatCurrency(account.equity)} · Float{' '}
+                <span
+                  className={
+                    totalFloatingPnl > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : totalFloatingPnl < 0
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                  }
+                >
+                  {formatCurrency(totalFloatingPnl, true)}
+                </span>
               </p>
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              <div className="flex items-center gap-0.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80">
-                {TIMEFRAMES.map((tf) => (
-                  <button
-                    key={tf}
-                    type="button"
-                    onClick={() => onChangeTimeframe(tf)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      state.timeframe === tf
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    {tf}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  !state.activeTradingAccount || state.activeTradingAccount.needsReconnect
-                    ? onOpenConnect()
-                    : onManualOrder(selectedSymbol, 'LONG')
-                }
-                disabled={busyAction === 'manual'}
-                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-              >
-                Open Long
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  !state.activeTradingAccount || state.activeTradingAccount.needsReconnect
-                    ? onOpenConnect()
-                    : onManualOrder(selectedSymbol, 'SHORT')
-                }
-                disabled={busyAction === 'manual'}
-                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-              >
-                Open Short
-              </button>
             </div>
           </div>
 
-          {/* Watchlist selector bar */}
-          <div className="flex items-center gap-1.5 overflow-x-auto py-3">
-            {state.quotes
-              .filter((q) => state.watchlist.includes(q.symbol))
-              .map((q) => {
-                const isSelected = q.symbol === selectedSymbol;
+          <div className="flex items-center gap-2 shrink-0">
+            {isHalted ? (
+              <button
+                type="button"
+                onClick={onResetHalt}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                Reset Halt
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onToggleBot}
+                disabled={busyAction === 'toggle'}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white transition-colors disabled:opacity-50 cursor-pointer ${
+                  isRunning
+                    ? 'bg-slate-700 hover:bg-slate-800 dark:bg-slate-600 dark:hover:bg-slate-500'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {isRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {isRunning ? 'Pause Bot' : 'Start Bot'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Fast Lot Size, Max Positions & Scalp Profit Exit Controls */}
+        <div className="px-4 sm:px-5 py-3 flex flex-wrap items-center gap-x-6 gap-y-3 bg-slate-50/70 dark:bg-slate-900/40">
+          {/* Lot Size */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Lot Size
+            </span>
+            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => commitLotSize(currentLot - 0.01)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Decrease lot size"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <input
+                type="number"
+                min={0.01}
+                max={10}
+                step={0.01}
+                value={lotDraft}
+                onChange={(e) => setLotDraft(e.target.value)}
+                onBlur={() => {
+                  const val = parseFloat(lotDraft);
+                  if (Number.isFinite(val)) commitLotSize(val);
+                  else setLotDraft(currentLot.toFixed(2));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const val = parseFloat(lotDraft);
+                    if (Number.isFinite(val)) commitLotSize(val);
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                className="w-16 text-center text-xs font-mono font-semibold tabular-nums bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none py-1"
+              />
+              <button
+                type="button"
+                onClick={() => commitLotSize(currentLot + 0.01)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Increase lot size"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="hidden md:flex items-center gap-1">
+              {LOT_PRESETS.map((preset) => {
+                const active = Math.abs(currentLot - preset) < 0.001;
                 return (
                   <button
-                    key={q.symbol}
+                    key={preset}
                     type="button"
-                    onClick={() => setSelectedSymbol(q.symbol)}
-                    className={`flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      isSelected
-                        ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:text-blue-300 font-semibold'
-                        : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                    onClick={() => commitLotSize(preset)}
+                    className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-blue-600 text-white font-semibold'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <span className="font-mono">{q.symbol}</span>
-                    <span
-                      className={`font-mono tabular-nums ${
-                        q.change24hPct >= 0
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {formatPct(q.change24hPct)}
-                    </span>
+                    {preset.toFixed(2)}
                   </button>
                 );
               })}
-          </div>
-
-          {/* Interactive Recharts Price & Indicator Chart */}
-          <div className="h-[310px] w-full mt-1">
-            {loadingChart && chartData.length === 0 ? (
-              <div className="h-full w-full flex items-center justify-center text-sm text-slate-500 dark:text-slate-400 gap-2">
-                <RefreshCw className="w-4 h-4 animate-spin" />
-                Loading market candles...
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="priceFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#2563EB" stopOpacity={isDark ? 0.28 : 0.16} />
-                      <stop offset="95%" stopColor="#2563EB" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                  <XAxis
-                    dataKey="label"
-                    tick={{ fill: axisTick, fontSize: 11, fontFamily: 'IBM Plex Mono' }}
-                    axisLine={false}
-                    tickLine={false}
-                    minTickGap={28}
-                  />
-                  <YAxis
-                    domain={priceDomain}
-                    orientation="right"
-                    tick={{ fill: axisTick, fontSize: 11, fontFamily: 'IBM Plex Mono' }}
-                    axisLine={false}
-                    tickLine={false}
-                    width={72}
-                    tickFormatter={(v) => formatPrice(Number(v), selectedSymbol)}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: tooltipBg,
-                      border: `1px solid ${tooltipBorder}`,
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                      fontFamily: 'IBM Plex Mono',
-                    }}
-                    formatter={(val, name) => {
-                      const labelMap: Record<string, string> = {
-                        close: 'Price',
-                        fast: `EMA ${state.strategyParams.ema_adx_trend.fastEma}`,
-                        slow: `EMA ${state.strategyParams.ema_adx_trend.slowEma}`,
-                        bbUpper: 'BB Upper',
-                        bbLower: 'BB Lower',
-                      };
-                      return [formatPrice(Number(val), selectedSymbol), labelMap[String(name)] ?? String(name)];
-                    }}
-                  />
-                  {state.activeStrategy === 'rsi_bollinger_mr' && (
-                    <>
-                      <Line
-                        type="monotone"
-                        dataKey="bbUpper"
-                        stroke="#64748B"
-                        strokeDasharray="4 4"
-                        dot={false}
-                        strokeWidth={1.2}
-                        isAnimationActive={false}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="bbLower"
-                        stroke="#64748B"
-                        strokeDasharray="4 4"
-                        dot={false}
-                        strokeWidth={1.2}
-                        isAnimationActive={false}
-                      />
-                    </>
-                  )}
-                  <Area
-                    type="monotone"
-                    dataKey="close"
-                    stroke="#2563EB"
-                    strokeWidth={2}
-                    fill="url(#priceFill)"
-                    isAnimationActive={false}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="fast"
-                    stroke="#16A34A"
-                    dot={false}
-                    strokeWidth={1.4}
-                    isAnimationActive={false}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="slow"
-                    stroke="#D97706"
-                    dot={false}
-                    strokeWidth={1.4}
-                    isAnimationActive={false}
-                  />
-                  {activePos && (
-                    <>
-                      <ReferenceLine
-                        y={activePos.stopLoss}
-                        stroke="#DC2626"
-                        strokeDasharray="4 3"
-                        label={{
-                          value: `SL ${formatPrice(activePos.stopLoss, selectedSymbol)}`,
-                          fill: '#DC2626',
-                          fontSize: 10,
-                          position: 'insideTopLeft',
-                        }}
-                      />
-                      <ReferenceLine
-                        y={activePos.takeProfit}
-                        stroke="#16A34A"
-                        strokeDasharray="4 3"
-                        label={{
-                          value: `TP ${formatPrice(activePos.takeProfit, selectedSymbol)}`,
-                          fill: '#16A34A',
-                          fontSize: 10,
-                          position: 'insideBottomLeft',
-                        }}
-                      />
-                    </>
-                  )}
-                </ComposedChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-
-          {/* Active Signal Rationale */}
-          {activeSignal && (
-            <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div className="text-slate-600 dark:text-slate-300">
-                <span
-                  className={`font-semibold mr-2 ${
-                    activeSignal.direction === 'LONG'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : activeSignal.direction === 'SHORT'
-                        ? 'text-rose-600 dark:text-rose-400'
-                        : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {activeSignal.direction}
-                </span>
-                <span>{activeSignal.reason}</span>
-              </div>
-              <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                SL {formatPrice(activeSignal.stopLoss, selectedSymbol)} · TP {formatPrice(activeSignal.takeProfit, selectedSymbol)}
-              </div>
             </div>
-          )}
-        </div>
+          </div>
 
-        {/* Right Column: Live Equity Curve & Activity */}
-        <div className="xl:col-span-4 flex flex-col gap-6">
-          <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 flex flex-col">
-            <div className="flex items-baseline justify-between mb-3">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Equity Curve</h3>
-              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                Peak {formatCurrency(account.peakEquity)}
+          <div className="h-5 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block" />
+
+          {/* Max Positions */}
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Max Positions
+            </span>
+            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => commitMaxPositions(maxPos - 1)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Decrease max positions"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <span className="w-10 text-center text-xs font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                {maxPos}
               </span>
-            </div>
-            <div className="h-[155px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={state.equityCurve} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop
-                        offset="5%"
-                        stopColor={account.equity >= account.startingBalance ? '#16A34A' : '#DC2626'}
-                        stopOpacity={0.22}
-                      />
-                      <stop
-                        offset="95%"
-                        stopColor={account.equity >= account.startingBalance ? '#16A34A' : '#DC2626'}
-                        stopOpacity={0}
-                      />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                  <YAxis
-                    hide
-                    domain={['dataMin - 25', 'dataMax + 25']}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: tooltipBg,
-                      border: `1px solid ${tooltipBorder}`,
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                      fontFamily: 'IBM Plex Mono',
-                    }}
-                    labelFormatter={(label) => formatTime(Number(label))}
-                    formatter={(value) => [formatCurrency(Number(value)), 'Equity']}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="equity"
-                    stroke={account.equity >= account.startingBalance ? '#16A34A' : '#DC2626'}
-                    strokeWidth={1.8}
-                    fill="url(#eqFill)"
-                    isAnimationActive={false}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-              <div className="flex justify-between items-center">
-                <span className="text-slate-500 dark:text-slate-400">Daily Loss Buffer</span>
-                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                  {account.dailyLossUtilizationPct.toFixed(0)}% used
-                </span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-300 ${
-                    account.dailyLossUtilizationPct >= 80
-                      ? 'bg-rose-500'
-                      : account.dailyLossUtilizationPct >= 50
-                        ? 'bg-amber-500'
-                        : 'bg-blue-600'
-                  }`}
-                  style={{ width: `${Math.min(100, account.dailyLossUtilizationPct)}%` }}
-                />
-              </div>
+              <button
+                type="button"
+                onClick={() => commitMaxPositions(maxPos + 1)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Increase max positions"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
 
-          <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 flex-1 flex flex-col">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mb-3">
-              Recent Activity
-            </h3>
-            <div className="space-y-2.5 overflow-y-auto max-h-[195px] pr-1">
-              {state.events.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400">No executions recorded yet.</p>
-              ) : (
-                state.events.slice(0, 12).map((ev) => (
-                  <div
-                    key={ev.id}
-                    className="pb-2.5 border-b border-slate-100 dark:border-slate-800/80 last:border-b-0 last:pb-0 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400 mb-0.5">
-                      <span className="font-medium text-slate-700 dark:text-slate-300">
-                        {ev.symbol ?? ev.type.replace(/_/g, ' ')}
-                      </span>
-                      <span className="font-mono tabular-nums">{formatTime(ev.time)}</span>
-                    </div>
-                    <p className="text-slate-600 dark:text-slate-400 leading-relaxed">{ev.message}</p>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
+          <div className="h-5 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block" />
 
-      {/* Open Positions Table */}
-      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Open Positions
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {state.positions.length} active · Managed by automated ATR stops and trailing ratchets
-            </p>
-          </div>
-          {state.positions.length > 0 && (
+          {/* Fast Scalp Profit Exit */}
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onFlattenAll}
-              disabled={busyAction === 'flatten'}
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              onClick={() => onUpdateRisk?.({ scalpFastExitEnabled: !fastExitOn })}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                fastExitOn
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+              }`}
             >
-              Close All Positions
+              <Zap className="w-3 h-3" />
+              Fast Profit Exit
             </button>
-          )}
+            {fastExitOn && (
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-2 py-1">
+                <span className="text-[11px] text-slate-400">$</span>
+                <input
+                  type="number"
+                  min={0.1}
+                  max={500}
+                  step={0.5}
+                  value={targetDraft}
+                  onChange={(e) => setTargetDraft(e.target.value)}
+                  onBlur={() => {
+                    const val = parseFloat(targetDraft);
+                    if (Number.isFinite(val)) commitScalpTarget(val);
+                    else setTargetDraft((risk.scalpTargetUsd ?? 2).toFixed(2));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const val = parseFloat(targetDraft);
+                      if (Number.isFinite(val)) commitScalpTarget(val);
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-12 text-xs font-mono font-semibold tabular-nums bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none"
+                />
+              </div>
+            )}
+          </div>
         </div>
-        {state.positions.length === 0 ? (
-          <div className="px-5 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-            No open positions right now. Start the bot to scan setups automatically, or open a sized trade above.
+      </section>
+
+      {/* Panel 1: Open Trades */}
+      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Open Trades
+            </h3>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {positions.length} / {maxPos}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={quickSymbol}
+              onChange={(e) => setQuickSymbol(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+            >
+              {state.watchlist.map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => onManualOrder(quickSymbol, 'LONG')}
+              disabled={busyAction !== null}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              <ArrowUpRight className="w-3.5 h-3.5" />
+              Long
+            </button>
+            <button
+              type="button"
+              onClick={() => onManualOrder(quickSymbol, 'SHORT')}
+              disabled={busyAction !== null}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              <ArrowDownRight className="w-3.5 h-3.5" />
+              Short
+            </button>
+            {positions.length > 0 && (
+              <button
+                type="button"
+                onClick={onFlattenAll}
+                disabled={busyAction !== null}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                Close All
+              </button>
+            )}
+          </div>
+        </div>
+
+        {positions.length === 0 ? (
+          <div className="px-5 py-10 text-center">
+            <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+              No open trades
+            </p>
+            <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
+              {isRunning
+                ? 'Analyzing signals and waiting for the next fast entry.'
+                : 'Press Start Bot or tap Long / Short above to open a trade.'}
+            </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-xs">
+            <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                  <th className="text-left font-medium px-5 py-3">Symbol</th>
-                  <th className="text-left font-medium px-3 py-3">Side</th>
-                  <th className="text-left font-medium px-3 py-3">Broker</th>
-                  <th className="text-right font-medium px-3 py-3">Size</th>
-                  <th className="text-right font-medium px-3 py-3">Entry</th>
-                  <th className="text-right font-medium px-3 py-3">Mark</th>
-                  <th className="text-right font-medium px-3 py-3">Stop / Target</th>
-                  <th className="text-right font-medium px-3 py-3">Unrealized P&L</th>
-                  <th className="text-right font-medium px-5 py-3">Action</th>
+                <tr className="border-b border-slate-100 dark:border-slate-800/80 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 px-4 sm:px-5">Pair</th>
+                  <th className="py-2.5 px-3">Side</th>
+                  <th className="py-2.5 px-3">Lots</th>
+                  <th className="py-2.5 px-3">Entry</th>
+                  <th className="py-2.5 px-3">Price</th>
+                  <th className="py-2.5 px-3 hidden md:table-cell">SL / TP</th>
+                  <th className="py-2.5 px-3 text-right">P&L</th>
+                  <th className="py-2.5 px-4 sm:px-5 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {state.positions.map((pos) => (
-                  <tr
-                    key={pos.id}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <td className="px-5 py-3 font-mono font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {pos.symbol}
-                    </td>
-                    <td
-                      className={`px-3 py-3 font-semibold whitespace-nowrap ${
-                        pos.side === 'LONG'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {positions.map((pos) => {
+                  const isLong = pos.side === 'LONG';
+                  const positive = pos.unrealizedPnl >= 0;
+                  return (
+                    <tr
+                      key={pos.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
                     >
-                      {pos.side}
-                    </td>
-                    <td className="px-3 py-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                      {brokerLabel(pos.broker)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                      {pos.quantity}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                      {formatPrice(pos.entryPrice, pos.symbol)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                      {formatPrice(pos.currentPrice, pos.symbol)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {formatPrice(pos.stopLoss, pos.symbol)} / {formatPrice(pos.takeProfit, pos.symbol)}
-                      {pos.trailingActive ? ' (Trail)' : ''}
-                    </td>
-                    <td
-                      className={`px-3 py-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
-                        pos.unrealizedPnl >= 0
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {formatCurrency(pos.unrealizedPnl, true)} ({pos.rMultiple >= 0 ? '+' : ''}
-                      {pos.rMultiple.toFixed(2)}R)
-                    </td>
-                    <td className="px-5 py-3 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onClosePosition(pos.id)}
-                        className="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                      <td className="py-3 px-4 sm:px-5">
+                        <div className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {pos.symbol}
+                        </div>
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-[140px]">
+                          {strategyLabel(pos.strategyId)}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3">
+                        <span
+                          className={`inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase ${
+                            isLong
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {isLong ? (
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          ) : (
+                            <ArrowDownRight className="w-3.5 h-3.5" />
+                          )}
+                          {pos.side}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {displayLotSize(pos.symbol, pos.quantity, pos.lotSize)}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                        {formatPrice(pos.entryPrice, pos.symbol)}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100">
+                        {formatPrice(pos.currentPrice, pos.symbol)}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400 hidden md:table-cell">
+                        <div>{formatPrice(pos.stopLoss, pos.symbol)}</div>
+                        <div>{formatPrice(pos.takeProfit, pos.symbol)}</div>
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums">
+                        <div
+                          className={`text-xs font-semibold ${
+                            positive
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {formatCurrency(pos.unrealizedPnl, true)}
+                        </div>
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {formatPct(pos.unrealizedPnlPct)}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 sm:px-5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => onClosePosition(pos.id)}
+                          disabled={busyAction !== null}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-rose-300 hover:text-rose-600 dark:hover:border-rose-500/40 dark:hover:text-rose-400 transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                          Close
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Live Strategy Scanner Table */}
-      <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Live Signal Scanner
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Evaluating {strategyLabel(state.activeStrategy)} on {state.timeframe} candles across {state.watchlist.length} markets
-          </p>
+      {/* Panel 2: Live Signals */}
+      <section className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Signals
+            </h3>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {activeSignalsCount} active · {state.timeframe}
+            </span>
+          </div>
+          <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+            Lot {currentLot.toFixed(2)}
+          </span>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                <th className="text-left font-medium px-5 py-3">Symbol</th>
-                <th className="text-left font-medium px-3 py-3">Signal</th>
-                <th className="text-right font-medium px-3 py-3">Price</th>
-                <th className="text-right font-medium px-3 py-3">ATR Stop</th>
-                <th className="text-right font-medium px-3 py-3">Target</th>
-                <th className="text-left font-medium px-5 py-3">Rationale</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-              {state.signals.map((sig) => (
-                <tr
-                  key={sig.symbol}
-                  onClick={() => setSelectedSymbol(sig.symbol)}
-                  className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+
+        {sortedSignals.length === 0 ? (
+          <div className="px-5 py-8 text-center text-xs text-slate-400 dark:text-slate-500">
+            Waiting for market data...
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/60">
+            {sortedSignals.map((sig) => {
+              const livePrice = quoteMap.get(sig.symbol) ?? sig.entryPrice;
+              const isLong = sig.direction === 'LONG';
+              const isShort = sig.direction === 'SHORT';
+              const hasAction = isLong || isShort;
+
+              return (
+                <div
+                  key={`${sig.symbol}-${sig.strategyId}`}
+                  className="px-4 sm:px-5 py-3 flex items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
                 >
-                  <td className="px-5 py-3 font-mono font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                    {sig.symbol}
-                  </td>
-                  <td
-                    className={`px-3 py-3 font-semibold whitespace-nowrap ${
-                      sig.direction === 'LONG'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : sig.direction === 'SHORT'
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    {sig.direction}
-                  </td>
-                  <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                    {formatPrice(sig.entryPrice, sig.symbol)}
-                  </td>
-                  <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                    {formatPrice(sig.stopLoss, sig.symbol)}
-                  </td>
-                  <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                    {formatPrice(sig.takeProfit, sig.symbol)}
-                  </td>
-                  <td className="px-5 py-3 text-slate-600 dark:text-slate-400 max-w-md truncate">
-                    {sig.reason}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-20 shrink-0">
+                      <div className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {sig.symbol}
+                      </div>
+                      <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                        {formatPrice(livePrice, sig.symbol)}
+                      </div>
+                    </div>
+
+                    <div className="w-16 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase ${
+                          isLong
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : isShort
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
+                        {isLong && <ArrowUpRight className="w-3.5 h-3.5" />}
+                        {isShort && <ArrowDownRight className="w-3.5 h-3.5" />}
+                        {sig.direction}
+                      </span>
+                    </div>
+
+                    <div className="hidden sm:flex items-center gap-2 min-w-0 flex-1">
+                      <div className="w-20 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden shrink-0">
+                        <div
+                          className={`h-full rounded-full ${
+                            isLong
+                              ? 'bg-emerald-500'
+                              : isShort
+                                ? 'bg-rose-500'
+                                : 'bg-slate-400 dark:bg-slate-600'
+                          }`}
+                          style={{ width: `${Math.min(100, Math.max(0, sig.strength))}%` }}
+                        />
+                      </div>
+                      <span className="font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400 w-9">
+                        {Math.round(sig.strength)}%
+                      </span>
+                      <span className="text-xs text-slate-400 dark:text-slate-500 truncate hidden lg:inline">
+                        {strategyLabel(sig.strategyId)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {hasAction ? (
+                      <button
+                        type="button"
+                        onClick={() => onManualOrder(sig.symbol, sig.direction as 'LONG' | 'SHORT')}
+                        disabled={busyAction !== null}
+                        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-white transition-colors disabled:opacity-50 cursor-pointer ${
+                          isLong
+                            ? 'bg-emerald-600 hover:bg-emerald-700'
+                            : 'bg-rose-600 hover:bg-rose-700'
+                        }`}
+                      >
+                        {isLong ? 'Buy' : 'Sell'}
+                      </button>
+                    ) : (
+                      <span className="text-xs font-mono tabular-nums text-slate-400 dark:text-slate-500 px-2">
+                        {Math.round(sig.strength)}%
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

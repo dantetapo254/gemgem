@@ -7,7 +7,7 @@ interface FaceVerifyStepProps {
   challengeToken: string;
   mode: 'enroll' | 'verify';
   displayName: string;
-  onSuccess: (token: string, user: AuthSessionUser) => void;
+  onSuccess: (token: string, user: AuthSessionUser, needsBiometricEnroll?: boolean) => void;
   onCancel: () => void;
 }
 
@@ -191,7 +191,7 @@ export function FaceVerifyStep({
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
       }
-      onSuccess(res.token, res.user);
+      onSuccess(res.token, res.user, res.needsBiometricEnroll);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Facial verification failed.');
       setProgress(0);

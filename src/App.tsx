@@ -7,6 +7,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  Palette,
   Pause,
   Play,
   Shield,
@@ -42,6 +43,7 @@ import {
   addLinkedAccount,
   closePosition,
   fetchBotState,
+  fetchCurrentSession,
   fetchLinkedAccounts,
   flattenAllPositions,
   logoutSession,
@@ -95,7 +97,27 @@ export default function App() {
 
 function AuthGate() {
   const [sessionUser, setSessionUser] = useState<AuthSessionUser | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    let active = true;
+    void fetchCurrentSession()
+      .then((res) => {
+        if (active && res.user) {
+          setSessionUser(res.user);
+        }
+      })
+      .catch(() => {
+        // No active session cookie — show login screen
+      })
+      .finally(() => {
+        if (active) setCheckingSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleLogout = useCallback(async () => {
     await logoutSession().catch(() => undefined);
@@ -118,6 +140,14 @@ function AuthGate() {
     setAuthToken(token);
     setSessionUser(user);
   };
+
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F16] flex items-center justify-center">
+        <div className="w-6 h-6 rounded-full border-2 border-blue-600 border-t-transparent animate-spin" />
+      </div>
+    );
+  }
 
   return (
     <>
@@ -145,7 +175,14 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
   const navItems = BASE_NAV_ITEMS.filter((item) => !item.adminOnly || sessionUser.role === 'admin');
   const [activeTab, setActiveTab] = useState<NavTab>(sessionUser.role === 'admin' ? 'admin' : 'overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [isDark, setIsDark] = useState(true);
+  const [theme, setTheme] = useState<'midnight' | 'obsidian' | 'emerald' | 'light'>(() => {
+    const saved = localStorage.getItem('kestrel_theme');
+    if (saved === 'midnight' || saved === 'obsidian' || saved === 'emerald' || saved === 'light') {
+      return saved;
+    }
+    return 'midnight';
+  });
+  const isDark = theme !== 'light';
   const [state, setState] = useState<BotStatePayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -171,9 +208,11 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
 
   useEffect(() => {
     const root = document.documentElement;
+    root.dataset.theme = theme;
+    localStorage.setItem('kestrel_theme', theme);
     if (isDark) root.classList.add('dark');
     else root.classList.remove('dark');
-  }, [isDark]);
+  }, [theme, isDark]);
 
   // Load Firestore cloud presets/trades only when Firebase user is verified
   useEffect(() => {
@@ -218,10 +257,7 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
     try {
       const res = await fetchLinkedAccounts();
       setLinkedAccounts(res.accounts);
-      if (
-        sessionUser.role === 'trader' &&
-        (!res.activeAccount || res.activeAccount.needsReconnect)
-      ) {
+      if (sessionUser.role === 'trader' && !res.activeAccount) {
         setSetupActive(true);
       }
     } catch {
@@ -251,7 +287,7 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
   };
 
   const handleAddAccount = async (
-    payload: { broker: BrokerId; login: string; password: string },
+    payload: { broker: BrokerId; login: string; server?: string; password?: string },
     startAfterConnect = false,
   ): Promise<LinkedBrokerAccountSummary> => {
     setBusyAction('connect-account');
@@ -350,13 +386,8 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
     if (state.status !== 'running') {
       const active = state.activeTradingAccount;
       if (!active) {
-        showToast('error', 'Connect a trading account (login and password) first.');
+        showToast('error', 'Connect a trading account first.');
         openConnectModal('exness');
-        return;
-      }
-      if (active.needsReconnect) {
-        showToast('error', 'Re-enter your trading account password to start the bot.');
-        openReconnectModal(active);
         return;
       }
     }
@@ -372,10 +403,14 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
     }
   };
 
-  const handleManualOrder = async (symbol: string, side: 'LONG' | 'SHORT') => {
+  const handleManualOrder = async (
+    symbol: string,
+    side: 'LONG' | 'SHORT',
+    options?: { quantity?: number; riskPct?: number; stopLoss?: number; takeProfit?: number },
+  ) => {
     setBusyAction('manual');
     try {
-      const res = await placeManualOrder(symbol, side);
+      const res = await placeManualOrder(symbol, side, options);
       setState(res.state);
       showToast('ok', `Opened ${side} ${symbol}.`);
     } catch (err) {
@@ -566,14 +601,37 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
           <PWAInstallButton fullWidth compact />
 
-          <button
-            type="button"
-            onClick={() => setIsDark((prev) => !prev)}
-            className="w-full flex items-center gap-3 px-3 py-2 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
-          >
-            {isDark ? <Sun className="w-4 h-4 shrink-0" /> : <Moon className="w-4 h-4 shrink-0" />}
-            <span>{isDark ? 'Light Theme' : 'Dark Theme'}</span>
-          </button>
+          <div className="px-2 py-2 rounded-lg bg-slate-100/70 dark:bg-slate-800/40 space-y-2">
+            <div className="flex items-center gap-1.5 px-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <Palette className="w-3.5 h-3.5" />
+              <span>Theme</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { id: 'midnight', label: 'Navy', dot: 'bg-[#1D4ED8]' },
+                  { id: 'obsidian', label: 'Black', dot: 'bg-zinc-900 ring-1 ring-zinc-600' },
+                  { id: 'emerald', label: 'Green', dot: 'bg-emerald-600' },
+                  { id: 'light', label: 'Light', dot: 'bg-white ring-1 ring-slate-300' },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTheme(t.id)}
+                  title={t.label}
+                  className={`flex flex-col items-center gap-1 py-1.5 rounded-md text-[10px] font-medium transition-colors cursor-pointer ${
+                    theme === t.id
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 ring-1 ring-blue-500/70'
+                      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700/50'
+                  }`}
+                >
+                  <span className={`w-3.5 h-3.5 rounded-full ${t.dot}`} />
+                  <span>{t.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div className="px-3 py-2 rounded-lg bg-slate-100/80 dark:bg-slate-800/50 space-y-2">
             <div className="min-w-0">
@@ -640,14 +698,30 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
             </nav>
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
               <PWAInstallButton fullWidth compact />
-              <button
-                type="button"
-                onClick={() => setIsDark((p) => !p)}
-                className="w-full flex items-center gap-3 px-3 py-2 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 cursor-pointer"
-              >
-                {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                <span>{isDark ? 'Light Theme' : 'Dark Theme'}</span>
-              </button>
+              <div className="grid grid-cols-4 gap-1 px-1 py-1">
+                {(
+                  [
+                    { id: 'midnight', label: 'Navy', dot: 'bg-[#1D4ED8]' },
+                    { id: 'obsidian', label: 'Black', dot: 'bg-zinc-900 ring-1 ring-zinc-600' },
+                    { id: 'emerald', label: 'Green', dot: 'bg-emerald-600' },
+                    { id: 'light', label: 'Light', dot: 'bg-white ring-1 ring-slate-300' },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTheme(t.id)}
+                    className={`flex flex-col items-center gap-1 py-1.5 rounded-md text-[10px] font-medium cursor-pointer ${
+                      theme === t.id
+                        ? 'bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-100 ring-1 ring-blue-500/70'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <span className={`w-3.5 h-3.5 rounded-full ${t.dot}`} />
+                    <span>{t.label}</span>
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={onLogout}
@@ -721,7 +795,7 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
           </div>
         </header>
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-6 max-w-[1440px] w-full mx-auto">
           {activeTab === 'admin' && sessionUser.role === 'admin' ? (
             <AdminView />
           ) : loadError && !state ? (
@@ -737,7 +811,7 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
                 />
               ))}
             </div>
-          ) : sessionUser.role === 'trader' && setupActive ? (
+          ) : setupActive ? (
             <BrokerSetupGate
               brokers={state.brokers}
               existingAccount={state.activeTradingAccount}
@@ -756,16 +830,17 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
               state={state}
               isDark={isDark}
               busyAction={busyAction}
-              onManualOrder={(symbol, side) => void handleManualOrder(symbol, side)}
+              onToggleBot={() => void handleToggleBot()}
+              onManualOrder={(symbol, side, options) => void handleManualOrder(symbol, side, options)}
               onClosePosition={(id) => void handleClosePosition(id)}
               onFlattenAll={() => void handleFlattenAll()}
               onResetHalt={() => void handleResetHalt()}
               onChangeTimeframe={(tf) => void handleUpdateStrategy({ timeframe: tf })}
-              onOpenConnect={() =>
-                state.activeTradingAccount?.needsReconnect
-                  ? openReconnectModal(state.activeTradingAccount)
-                  : openConnectModal('exness')
-              }
+              onOpenConnect={() => openConnectModal('exness')}
+              onReconfigureBroker={() => {
+                setSetupActive(true);
+              }}
+              onUpdateRisk={(patch) => void handleUpdateRisk(patch)}
             />
           ) : activeTab === 'strategies' ? (
             <StrategiesView
@@ -784,6 +859,7 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
           ) : activeTab === 'risk' ? (
             <RiskView
               state={state}
+              isAdmin={sessionUser.role === 'admin'}
               busyAction={busyAction}
               onUpdateRisk={(patch) => void handleUpdateRisk(patch)}
               onResetHalt={() => void handleResetHalt()}
@@ -793,6 +869,7 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
           ) : activeTab === 'brokerages' ? (
             <BrokeragesView
               state={state}
+              isAdmin={sessionUser.role === 'admin'}
               accounts={linkedAccounts}
               busyAction={busyAction}
               onOpenConnect={openConnectModal}
@@ -808,6 +885,42 @@ function WorkspaceShell({ sessionUser, onLogout }: WorkspaceShellProps) {
             />
           )}
         </main>
+
+        {/* Thumb-friendly Mobile Bottom Navigation */}
+        <nav
+          aria-label="Mobile navigation"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-16 bg-white/95 dark:bg-[#0A101D]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 items-center px-1"
+        >
+          {(
+            [
+              { id: 'overview' as NavTab, label: 'Bot', icon: Activity },
+              { id: 'strategies' as NavTab, label: 'Strategy', icon: Sliders },
+              { id: 'brokerages' as NavTab, label: 'Broker', icon: Cable },
+              { id: 'ledger' as NavTab, label: 'Trades', icon: BookOpen },
+            ]
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSetupActive(false);
+                  setActiveTab(item.id);
+                }}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-lg transition-colors cursor-pointer ${
+                  active
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="text-[10px] font-semibold tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
 
       <ConnectAccountModal

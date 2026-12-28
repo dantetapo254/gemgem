@@ -16,9 +16,11 @@ import type {
 } from '../../shared/types.ts';
 import { testBrokerConnection } from '../lib/api.ts';
 import { brokerLabel, formatDateTime } from '../lib/format.ts';
+import { Mt5EaBridgeCard } from './Mt5EaBridgeCard.tsx';
 
 interface BrokeragesViewProps {
   state: BotStatePayload;
+  isAdmin: boolean;
   accounts: LinkedBrokerAccountSummary[];
   busyAction: string | null;
   onOpenConnect: (broker?: BrokerId) => void;
@@ -38,6 +40,7 @@ interface ConnectivityReport {
 
 export function BrokeragesView({
   state,
+  isAdmin,
   accounts,
   busyAction,
   onOpenConnect,
@@ -98,7 +101,7 @@ export function BrokeragesView({
               My Trading Accounts
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Connect any Exness, Deriv, MetaTrader, or exchange account using only your login and password. An active account is required to run the bot.
+              Connect any Exness, Deriv, MetaTrader, or exchange account using your broker and account ID. No trading password required.
             </p>
           </div>
           <button
@@ -121,7 +124,7 @@ export function BrokeragesView({
                 No trading account connected yet
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                Add your Exness, Deriv, MT5, or other broker login and password to unlock automated trading and manual execution.
+                Add your Exness, Deriv, MT5, or other broker account ID to unlock automated trading and manual execution.
               </p>
             </div>
             <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
@@ -162,6 +165,7 @@ export function BrokeragesView({
                     </span>
                     <span className="text-xs font-mono text-slate-600 dark:text-slate-300">
                       {acc.loginMasked}
+                      {acc.server ? ` · ${acc.server}` : ''}
                     </span>
                     {acc.isActive && !acc.needsReconnect && (
                       <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
@@ -202,19 +206,21 @@ export function BrokeragesView({
                     </button>
                   ) : null}
 
-                  <button
-                    type="button"
-                    onClick={() => void runTest(acc.broker)}
-                    disabled={testing === acc.broker}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
-                  >
-                    {testing === acc.broker ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <PlugZap className="w-3.5 h-3.5" />
-                    )}
-                    Test
-                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => void runTest(acc.broker)}
+                      disabled={testing === acc.broker}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+                    >
+                      {testing === acc.broker ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <PlugZap className="w-3.5 h-3.5" />
+                      )}
+                      Test
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -232,11 +238,14 @@ export function BrokeragesView({
         )}
       </div>
 
+      {/* Free MT5 Expert Advisor (EA) HTTP Bridge — Admin Only */}
+      {isAdmin && <Mt5EaBridgeCard />}
+
       {/* Security note */}
       <div className="px-4 py-3 rounded-xl bg-slate-100/80 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-400">
         <Lock className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
         <span>
-          Traders only enter their account <strong>login</strong> and <strong>password</strong>. Passwords are encrypted server-side and never displayed back in the app.
+          Traders only need their broker and account ID — no trading account password is required to add an account.
         </span>
       </div>
 
@@ -351,19 +360,21 @@ export function BrokeragesView({
                 >
                   {linkedCount > 0 ? 'Add Another' : 'Connect Account'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void runTest(broker.id)}
-                  disabled={testing === broker.id}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-                >
-                  {testing === broker.id ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <PlugZap className="w-3.5 h-3.5" />
-                  )}
-                  Test
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => void runTest(broker.id)}
+                    disabled={testing === broker.id}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                  >
+                    {testing === broker.id ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PlugZap className="w-3.5 h-3.5" />
+                    )}
+                    Test
+                  </button>
+                )}
               </div>
             </div>
           );

@@ -41,6 +41,40 @@ body {
   background: rgba(148, 163, 184, 0.45);
 }
 
+/* Multi-theme surface overrides */
+html[data-theme="obsidian"].dark body,
+html[data-theme="obsidian"].dark .dark\:bg-\[\#0B0F16\] {
+  background-color: #07080a;
+}
+html[data-theme="obsidian"].dark .dark\:bg-\[\#0E131D\],
+html[data-theme="obsidian"].dark .dark\:bg-\[\#0A101D\]\/95 {
+  background-color: #0c0d11;
+}
+html[data-theme="obsidian"].dark .dark\:bg-\[\#111827\] {
+  background-color: #13151b;
+}
+html[data-theme="obsidian"].dark .dark\:border-slate-800 {
+  border-color: #232730;
+}
+
+html[data-theme="emerald"].dark body,
+html[data-theme="emerald"].dark .dark\:bg-\[\#0B0F16\] {
+  background-color: #05110d;
+}
+html[data-theme="emerald"].dark .dark\:bg-\[\#0E131D\],
+html[data-theme="emerald"].dark .dark\:bg-\[\#0A101D\]\/95 {
+  background-color: #081712;
+}
+html[data-theme="emerald"].dark .dark\:bg-\[\#111827\] {
+  background-color: #0d211b;
+}
+html[data-theme="emerald"].dark .dark\:border-slate-800 {
+  border-color: #1a3a30;
+}
+html[data-theme="emerald"].dark input[type="range"] {
+  accent-color: #10b981;
+}
+
 /* Range input refinement */
 input[type="range"] {
   accent-color: #2563eb;

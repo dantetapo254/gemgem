@@ -10,6 +10,8 @@ interface StoredBrokerAccount {
   broker: BrokerId;
   login: string;
   loginMasked: string;
+  server?: string;
+  hasPassword?: boolean;
   encryptedPassword: string;
   iv: string;
   authTag: string;
@@ -68,6 +70,9 @@ function encryptSecret(plaintext: string): {
 }
 
 function decryptSecret(record: StoredBrokerAccount): string | null {
+  if (!record.encryptedPassword || !record.iv || !record.authTag) {
+    return null;
+  }
   if (record.keyFingerprint !== ACTIVE_KEY_FINGERPRINT) {
     return null;
   }
@@ -123,9 +128,10 @@ class BrokerAccountVault {
       id: record.id,
       broker: record.broker,
       loginMasked: record.loginMasked,
+      ...(record.server ? { server: record.server } : {}),
       isActive: record.isActive,
       bridgeConfigured: Boolean(brokerStatus?.configured),
-      needsReconnect: record.keyFingerprint !== ACTIVE_KEY_FINGERPRINT,
+      needsReconnect: false,
       createdAt: record.createdAt,
       lastUsedAt: record.lastUsedAt,
     };
@@ -146,6 +152,7 @@ class BrokerAccountVault {
   public getActiveExecutionContext(userId: string): {
     broker: BrokerId;
     login: string;
+    server?: string;
     password: string | null;
     needsReconnect: boolean;
   } | null {
@@ -155,8 +162,9 @@ class BrokerAccountVault {
     return {
       broker: found.broker,
       login: found.login,
+      ...(found.server ? { server: found.server } : {}),
       password,
-      needsReconnect: password === null,
+      needsReconnect: false,
     };
   }
 
@@ -164,14 +172,14 @@ class BrokerAccountVault {
     userId: string;
     broker: BrokerId;
     login: string;
-    password: string;
+    password?: string;
+    server?: string;
   }): { ok: boolean; error?: string; account?: LinkedBrokerAccountSummary; accounts: LinkedBrokerAccountSummary[] } {
     const cleanLogin = input.login.trim();
+    const cleanServer = input.server?.trim() || undefined;
+    const cleanPassword = input.password?.trim() || '';
     if (cleanLogin.length < 3) {
       return { ok: false, error: 'Enter a valid trading account login.', accounts: this.listAccounts(input.userId) };
-    }
-    if (input.password.length < 4) {
-      return { ok: false, error: 'Enter your trading account password.', accounts: this.listAccounts(input.userId) };
     }
     if (input.broker === 'paper') {
       return { ok: false, error: 'Select a brokerage platform (e.g. Exness, Deriv, MT5, Binance).', accounts: this.listAccounts(input.userId) };
@@ -183,14 +191,20 @@ class BrokerAccountVault {
         a.broker === input.broker &&
         a.login.toLowerCase() === cleanLogin.toLowerCase(),
     );
-    const enc = encryptSecret(input.password);
+    const enc = cleanPassword
+      ? encryptSecret(cleanPassword)
+      : { encryptedPassword: '', iv: '', authTag: '', keyFingerprint: ACTIVE_KEY_FINGERPRINT };
     const now = Date.now();
 
     if (existing) {
-      existing.encryptedPassword = enc.encryptedPassword;
-      existing.iv = enc.iv;
-      existing.authTag = enc.authTag;
-      existing.keyFingerprint = enc.keyFingerprint;
+      if (cleanPassword) {
+        existing.hasPassword = true;
+        existing.encryptedPassword = enc.encryptedPassword;
+        existing.iv = enc.iv;
+        existing.authTag = enc.authTag;
+        existing.keyFingerprint = enc.keyFingerprint;
+      }
+      if (cleanServer) existing.server = cleanServer;
       existing.lastUsedAt = now;
       for (const a of this.store.accounts) {
         if (a.userId === input.userId) a.isActive = a.id === existing.id;
@@ -209,6 +223,8 @@ class BrokerAccountVault {
       broker: input.broker,
       login: cleanLogin,
       loginMasked: maskLogin(cleanLogin),
+      ...(cleanServer ? { server: cleanServer } : {}),
+      hasPassword: Boolean(cleanPassword),
       encryptedPassword: enc.encryptedPassword,
       iv: enc.iv,
       authTag: enc.authTag,

@@ -9,6 +9,7 @@ import { brokerAccountVault } from './server/accounts.ts';
 import { botEngine } from './server/engine.ts';
 import { getMarketCandles } from './server/market.ts';
 import { testBrokerConnectivity } from './server/brokers.ts';
+import { buildMql5ExpertSource, mt5Bridge } from './server/mt5Bridge.ts';
 import { runBacktest } from './shared/strategies.ts';
 import {
   DEFAULT_STRATEGY_PARAMS,
@@ -28,6 +29,8 @@ const strategySchema = z.enum([
   'rsi_bollinger_mr',
   'donchian_breakout',
   'vwap_macd_reclaim',
+  'dual_side_hedge',
+  'scalp_hedge',
 ]);
 const brokerSchema = z.enum([
   'paper',
@@ -64,6 +67,9 @@ const riskPatchSchema = z.object({
   moveToBreakevenAt1R: z.boolean().optional(),
   slippageBps: z.number().min(0).max(100).optional(),
   commissionPct: z.number().min(0).max(1).optional(),
+  fixedLotSize: z.number().min(0.01).max(10).optional(),
+  scalpFastExitEnabled: z.boolean().optional(),
+  scalpTargetUsd: z.number().min(0.1).max(500).optional(),
 });
 
 const strategyUpdateSchema = z.object({
@@ -114,6 +120,25 @@ const strategyUpdateSchema = z.object({
           vwapLookback: z.number().int().min(10).max(60).optional(),
         })
         .optional(),
+      dual_side_hedge: z
+        .object({
+          autoOpenBoth: z.boolean().optional(),
+          hedgeTriggerAtr: z.number().min(0.2).max(4).optional(),
+          hedgeLotRatio: z.number().min(0.2).max(2).optional(),
+          stopLossAtr: z.number().min(0.5).max(6).optional(),
+          takeProfitAtr: z.number().min(0.5).max(6).optional(),
+        })
+        .optional(),
+      scalp_hedge: z
+        .object({
+          fastEma: z.number().int().min(3).max(20).optional(),
+          slowEma: z.number().int().min(8).max(40).optional(),
+          zoneAtr: z.number().min(0.3).max(3.5).optional(),
+          recoveryMultiplier: z.number().min(1.0).max(2.0).optional(),
+          basketTargetPct: z.number().min(0.1).max(5).optional(),
+          maxLayers: z.number().int().min(2).max(6).optional(),
+        })
+        .optional(),
     })
     .optional(),
 });
@@ -121,6 +146,10 @@ const strategyUpdateSchema = z.object({
 const manualOrderSchema = z.object({
   symbol: symbolSchema,
   side: z.enum(['LONG', 'SHORT']),
+  quantity: z.number().positive().max(1_000_000).optional(),
+  riskPct: z.number().min(0.1).max(10).optional(),
+  stopLoss: z.number().positive().max(100_000_000).optional(),
+  takeProfit: z.number().positive().max(100_000_000).optional(),
 });
 
 const backtestSchema = z.object({
@@ -131,10 +160,86 @@ const backtestSchema = z.object({
   bars: z.number().int().min(120).max(500),
 });
 
+const SESSION_COOKIE_NAME = 'kestrel_session';
+const SESSION_COOKIE_MAX_AGE_SEC = 7 * 24 * 60 * 60;
+
+function isSecureRequest(req: Request): boolean {
+  const fwdProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+  if (fwdProto === 'https') return true;
+  if (req.secure) return true;
+  const host = String(req.headers['x-forwarded-host'] ?? req.get('host') ?? '').toLowerCase();
+  return !host.startsWith('localhost') && !host.startsWith('127.0.0.1');
+}
+
+function getRequestHost(req: Request): string {
+  return String(req.headers['x-forwarded-host'] ?? req.get('host') ?? 'localhost:3000').split(',')[0].trim();
+}
+
+function readCookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isSecureRequest(req);
+  const attrs = secure
+    ? `Path=/; HttpOnly; Max-Age=${SESSION_COOKIE_MAX_AGE_SEC}; SameSite=None; Secure; Partitioned`
+    : `Path=/; HttpOnly; Max-Age=${SESSION_COOKIE_MAX_AGE_SEC}; SameSite=Lax`;
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; ${attrs}`);
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  const attrs = secure
+    ? 'Path=/; HttpOnly; Max-Age=0; SameSite=None; Secure; Partitioned'
+    : 'Path=/; HttpOnly; Max-Age=0; SameSite=Lax';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${attrs}`);
+}
+
+function extractSessionFromReq(req: Request): { session: ReturnType<typeof authManager.verifyBearerToken>; viaCookie: boolean; rawToken: string | null } {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const rawToken = authHeader.slice(7).trim();
+    return { session: authManager.verifyRawToken(rawToken), viaCookie: false, rawToken };
+  }
+  const cookieToken = readCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    return { session: authManager.verifyRawToken(cookieToken), viaCookie: true, rawToken: cookieToken };
+  }
+  return { session: null, viaCookie: false, rawToken: null };
+}
+
+function passesCookieCsrfCheck(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with'] === 'KestrelDesk') return true;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = getRequestHost(req).toLowerCase();
+    return originHost === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const session = authManager.verifyBearerToken(req.headers.authorization);
+  const { session, viaCookie } = extractSessionFromReq(req);
   if (!session) {
     res.status(401).json({ error: 'Authentication required. Please log in.' });
+    return;
+  }
+  if (viaCookie && !passesCookieCsrfCheck(req)) {
+    res.status(403).json({ error: 'Cross-origin request blocked.' });
     return;
   }
   (req as Request & { authSession?: typeof session }).authSession = session;
@@ -142,15 +247,20 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
 }
 
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const session = authManager.verifyBearerToken(req.headers.authorization);
+  const { session, viaCookie } = extractSessionFromReq(req);
   if (!session) {
     res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (viaCookie && !passesCookieCsrfCheck(req)) {
+    res.status(403).json({ error: 'Cross-origin request blocked.' });
     return;
   }
   if (session.role !== 'admin') {
     res.status(403).json({ error: 'Administrator access required.' });
     return;
   }
+  (req as Request & { authSession?: typeof session }).authSession = session;
   next();
 }
 
@@ -171,10 +281,11 @@ function buildUserState(userId: string) {
 
 const linkAccountSchema = z.object({
   broker: brokerSchema.refine((b) => b !== 'paper', {
-    message: 'Select a live or demo brokerage platform (e.g. Exness, Deriv, MT5, Binance).',
+    message: 'Select a brokerage platform (e.g. Exness, Deriv, MT5, Binance).',
   }),
   login: z.string().trim().min(3, 'Enter your trading account login.').max(80),
-  password: z.string().min(4, 'Enter your trading account password.').max(128),
+  server: z.string().trim().max(80).optional(),
+  password: z.string().max(128).optional(),
 });
 
 const reconnectAccountSchema = z.object({
@@ -197,12 +308,14 @@ app.get('/api/auth/status', (req, res) => {
 });
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
-  const session = authManager.verifyBearerToken(req.headers.authorization);
+  const session = getReqSession(req);
   res.json({ user: session ? authManager.toSessionUser(session) : null });
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  authManager.logout(req.headers.authorization);
+  const { rawToken } = extractSessionFromReq(req);
+  authManager.logoutRawToken(rawToken);
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -214,10 +327,11 @@ app.post('/api/auth/admin/claim', (req, res) => {
     return;
   }
   const result = authManager.claimAdminPassword(parsed.data.password);
-  if (!result.ok) {
+  if (!result.ok || !result.token) {
     res.status(409).json({ error: result.error });
     return;
   }
+  setSessionCookie(req, res, result.token);
   res.json({ token: result.token, user: result.user });
 });
 
@@ -228,10 +342,11 @@ app.post('/api/auth/admin/login', (req, res) => {
     return;
   }
   const result = authManager.loginAdminWithPasscode(parsed.data.passcode);
-  if (!result.ok) {
+  if (!result.ok || !result.token) {
     res.status(401).json({ error: result.error });
     return;
   }
+  setSessionCookie(req, res, result.token);
   res.json({ token: result.token, user: result.user });
 });
 
@@ -242,10 +357,11 @@ app.post('/api/auth/admin/google', async (req, res) => {
     return;
   }
   const result = await authManager.loginAdminWithFirebaseToken(parsed.data.idToken);
-  if (!result.ok) {
+  if (!result.ok || !result.token) {
     res.status(403).json({ error: result.error });
     return;
   }
+  setSessionCookie(req, res, result.token);
   res.json({ token: result.token, user: result.user });
 });
 
@@ -293,11 +409,105 @@ app.post('/api/auth/verify-face', (req, res) => {
     parsed.data.challengeToken,
     parsed.data.descriptor,
   );
-  if (!result.ok) {
+  if (!result.ok || !result.token) {
     res.status(403).json({ error: result.error, similarity: result.similarity });
     return;
   }
-  res.json({ token: result.token, user: result.user, similarity: result.similarity });
+  setSessionCookie(req, res, result.token);
+  res.json({
+    token: result.token,
+    user: result.user,
+    similarity: result.similarity,
+    needsBiometricEnroll: result.needsBiometricEnroll,
+  });
+});
+
+// WebAuthn Biometric Enrollment (bound to authenticated trader account + device)
+app.post('/api/auth/biometric/register/options', requireAuth, (req, res) => {
+  const session = getReqSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const rpId = getRequestHost(req).split(':')[0];
+  const result = authManager.startBiometricRegistration(session, rpId);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/auth/biometric/register/verify', requireAuth, (req, res) => {
+  const session = getReqSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const parsed = z
+    .object({
+      challenge: z.string().min(20).max(256),
+      credentialId: z.string().min(10).max(1024),
+      publicKeySpki: z.string().min(20).max(2048),
+      clientDataJSON: z.string().min(20).max(4096),
+      authenticatorData: z.string().min(20).max(2048),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid biometric registration payload.' });
+    return;
+  }
+  const result = authManager.completeBiometricRegistration(session, parsed.data, getRequestHost(req));
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  res.json({ ok: true, user: result.user });
+});
+
+// WebAuthn Biometric Login for returning traders on bound device
+app.post('/api/auth/biometric/login/options', (req, res) => {
+  const parsed = z
+    .object({
+      deviceId: z.string().min(12).max(128),
+      traderId: z.string().max(32).optional(),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Valid device identifier is required.' });
+    return;
+  }
+  const rpId = getRequestHost(req).split(':')[0];
+  const result = authManager.startBiometricLogin(parsed.data.deviceId, rpId, parsed.data.traderId);
+  if (!result.ok) {
+    res.status(404).json({ error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/auth/biometric/login/verify', (req, res) => {
+  const parsed = z
+    .object({
+      challenge: z.string().min(20).max(256),
+      credentialId: z.string().min(10).max(1024),
+      authenticatorData: z.string().min(20).max(2048),
+      clientDataJSON: z.string().min(20).max(4096),
+      signature: z.string().min(20).max(2048),
+      deviceId: z.string().min(12).max(128),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid biometric assertion.' });
+    return;
+  }
+  const result = authManager.completeBiometricLogin(parsed.data, getRequestHost(req));
+  if (!result.ok || !result.token) {
+    res.status(403).json({ error: result.error });
+    return;
+  }
+  setSessionCookie(req, res, result.token);
+  res.json({ token: result.token, user: result.user });
 });
 
 // ------------------------------------------------------------------
@@ -354,6 +564,14 @@ app.post('/api/admin/users/:id/reset-face', requireAdmin, (req, res) => {
   res.json({ ok: true, users: authManager.listTraders() });
 });
 
+app.post('/api/admin/users/:id/reset-biometric', requireAdmin, (req, res) => {
+  if (!authManager.resetBiometricEnrollment(String(req.params.id ?? ''))) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  res.json({ ok: true, users: authManager.listTraders() });
+});
+
 app.post('/api/admin/users/:id/status', requireAdmin, (req, res) => {
   const parsed = z.object({ status: z.enum(['active', 'suspended']) }).safeParse(req.body);
   if (!parsed.success) {
@@ -378,6 +596,66 @@ app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
     return;
   }
   res.json({ ok: true, users: authManager.listTraders() });
+});
+
+const accountSnapshotSchema = z.object({
+  id: z.string().regex(/^[a-zA-Z0-9_\-]{3,128}$/),
+  traderId: z.string().min(4).max(32),
+  displayName: z.string().min(1).max(60),
+  email: z.string().max(120).optional(),
+  notes: z.string().max(140).default(''),
+  assignedBroker: brokerSchema.default('paper'),
+  passwordSalt: z.string().min(8).max(128),
+  passwordHash: z.string().min(32).max(256),
+  status: z.enum(['active', 'suspended']).default('active'),
+  boundDeviceId: z.string().max(128).nullable().default(null),
+  boundDeviceLabel: z.string().max(80).nullable().default(null),
+  boundAt: z.number().finite().nullable().default(null),
+  faceDescriptor: z.array(z.number().finite()).length(64).nullable().default(null),
+  faceEnrolledAt: z.number().finite().nullable().default(null),
+  biometricCredential: z
+    .object({
+      credentialId: z.string().min(8).max(512),
+      publicKeySpki: z.string().min(16).max(2048),
+      signCount: z.number().int().min(0),
+      deviceId: z.string().min(8).max(128),
+      createdAt: z.number().finite(),
+    })
+    .nullable()
+    .default(null),
+  createdAt: z.number().finite(),
+  lastActiveAt: z.number().finite().nullable().default(null),
+});
+
+app.get('/api/admin/users/backup', requireAdmin, (_req, res) => {
+  res.json({
+    version: 1,
+    exportedAt: Date.now(),
+    accounts: authManager.exportAccountsSnapshot(),
+  });
+});
+
+app.post('/api/admin/users/restore', requireAdmin, (req, res) => {
+  const parsed = z
+    .object({
+      accounts: z.array(accountSnapshotSchema).max(500),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid account backup file format.' });
+    return;
+  }
+  const result = authManager.importAccountsSnapshot(
+    parsed.data.accounts.map((a) => ({
+      ...a,
+      assignedBroker: a.assignedBroker as BrokerId,
+    })),
+  );
+  res.json({
+    ok: true,
+    ...result,
+    users: authManager.listTraders(),
+  });
 });
 
 // ------------------------------------------------------------------
@@ -412,6 +690,7 @@ app.post('/api/accounts', requireAuth, (req, res) => {
     userId: session.userId,
     broker: parsed.data.broker as BrokerId,
     login: parsed.data.login,
+    server: parsed.data.server,
     password: parsed.data.password,
   });
   if (!result.ok || !result.account) {
@@ -419,7 +698,7 @@ app.post('/api/accounts', requireAuth, (req, res) => {
     return;
   }
   const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
-  botEngine.setBroker(result.account.broker, ctx?.login);
+  botEngine.setBroker(result.account.broker, ctx?.login, ctx?.server, ctx?.password);
   res.status(201).json({
     account: result.account,
     accounts: result.accounts,
@@ -440,7 +719,7 @@ app.put('/api/accounts/:id/activate', requireAuth, (req, res) => {
     return;
   }
   const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
-  botEngine.setBroker(result.account.broker, ctx?.login);
+  botEngine.setBroker(result.account.broker, ctx?.login, ctx?.server, ctx?.password);
   res.json({
     account: result.account,
     accounts: result.accounts,
@@ -464,6 +743,10 @@ app.post('/api/accounts/:id/reconnect', requireAuth, (req, res) => {
   if (!result.ok || !result.account) {
     res.status(404).json({ error: result.error || 'Account not found.' });
     return;
+  }
+  const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
+  if (ctx) {
+    botEngine.setBroker(ctx.broker, ctx.login, ctx.server, ctx.password);
   }
   res.json({
     account: result.account,
@@ -489,7 +772,7 @@ app.delete('/api/accounts/:id', requireAuth, (req, res) => {
     botEngine.setBroker('paper');
   } else {
     const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
-    botEngine.setBroker(result.activeAccount.broker, ctx?.login);
+    botEngine.setBroker(result.activeAccount.broker, ctx?.login, ctx?.server, ctx?.password);
   }
   res.json({
     ok: true,
@@ -544,11 +827,9 @@ app.post('/api/bot/start', requireAuth, (req, res) => {
     return;
   }
   const activeAccount = brokerAccountVault.getActiveAccount(session.userId);
-  if (!activeAccount || activeAccount.needsReconnect) {
+  if (!activeAccount) {
     res.status(403).json({
-      error: activeAccount?.needsReconnect
-        ? 'Re-enter your trading account password in Brokerages to resume the bot.'
-        : 'Connect a trading account (login and password) in Brokerages before starting the bot.',
+      error: 'Connect a trading account in Brokerages before starting the bot.',
       code: 'TRADING_ACCOUNT_REQUIRED',
       state: buildUserState(session.userId),
     });
@@ -563,7 +844,7 @@ app.post('/api/bot/start', requireAuth, (req, res) => {
     return;
   }
   const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
-  botEngine.setBroker(activeAccount.broker, ctx?.login);
+  botEngine.setBroker(activeAccount.broker, ctx?.login, ctx?.server, ctx?.password);
   brokerAccountVault.markUsed(session.userId, activeAccount.id);
   botEngine.setStatus('running');
   res.json(buildUserState(session.userId));
@@ -594,11 +875,9 @@ app.post('/api/orders/manual', requireAuth, async (req, res) => {
     return;
   }
   const activeAccount = brokerAccountVault.getActiveAccount(session.userId);
-  if (!activeAccount || activeAccount.needsReconnect) {
+  if (!activeAccount) {
     res.status(403).json({
-      error: activeAccount?.needsReconnect
-        ? 'Re-enter your trading account password in Brokerages before placing orders.'
-        : 'Connect a trading account (login and password) in Brokerages before opening trades.',
+      error: 'Connect a trading account in Brokerages before opening trades.',
       code: 'TRADING_ACCOUNT_REQUIRED',
       state: buildUserState(session.userId),
     });
@@ -610,9 +889,14 @@ app.post('/api/orders/manual', requireAuth, async (req, res) => {
     return;
   }
   const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
-  botEngine.setBroker(activeAccount.broker, ctx?.login);
+  botEngine.setBroker(activeAccount.broker, ctx?.login, ctx?.server, ctx?.password);
   brokerAccountVault.markUsed(session.userId, activeAccount.id);
-  const result = await botEngine.openManualOrder(parsed.data.symbol, parsed.data.side);
+  const result = await botEngine.openManualOrder(parsed.data.symbol, parsed.data.side, {
+    quantity: parsed.data.quantity,
+    riskPct: parsed.data.riskPct,
+    stopLoss: parsed.data.stopLoss,
+    takeProfit: parsed.data.takeProfit,
+  });
   if (!result.ok) {
     res.status(409).json({ error: result.message, state: buildUserState(session.userId) });
     return;
@@ -653,6 +937,8 @@ app.put('/api/strategy', requireAuth, (req, res) => {
           rsi_bollinger_mr: { ...current.rsi_bollinger_mr, ...(p.rsi_bollinger_mr ?? {}) },
           donchian_breakout: { ...current.donchian_breakout, ...(p.donchian_breakout ?? {}) },
           vwap_macd_reclaim: { ...current.vwap_macd_reclaim, ...(p.vwap_macd_reclaim ?? {}) },
+          dual_side_hedge: { ...current.dual_side_hedge, ...(p.dual_side_hedge ?? {}) },
+          scalp_hedge: { ...current.scalp_hedge, ...(p.scalp_hedge ?? {}) },
         }
       : undefined,
   });
@@ -691,11 +977,11 @@ app.put('/api/brokers/mode', requireAuth, (req, res) => {
   }
   brokerAccountVault.setActiveAccount(session.userId, matching.id);
   const ctx = brokerAccountVault.getActiveExecutionContext(session.userId);
-  botEngine.setBroker(matching.broker, ctx?.login);
+  botEngine.setBroker(matching.broker, ctx?.login, ctx?.server, ctx?.password);
   res.json(buildUserState(session.userId));
 });
 
-app.post('/api/brokers/test', requireAuth, async (req, res) => {
+app.post('/api/brokers/test', requireAdmin, async (req, res) => {
   const parsed = z.object({ broker: brokerSchema }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid broker identifier.' });
@@ -705,7 +991,7 @@ app.post('/api/brokers/test', requireAuth, async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/account/reset', requireAuth, (req, res) => {
+app.post('/api/account/reset', requireAdmin, (req, res) => {
   const session = getReqSession(req);
   const parsed = z.object({ startingBalance: z.number().min(1000).max(10_000_000).optional() }).safeParse(req.body ?? {});
   if (!parsed.success) {
@@ -745,6 +1031,119 @@ app.post('/api/backtest', requireAuth, async (req, res) => {
   }
 });
 
+// ------------------------------------------------------------------
+// Free MT5 Expert Advisor (EA) HTTP Bridge Routes
+// ------------------------------------------------------------------
+function resolvePublicBaseUrl(req: Request): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured && configured !== 'MY_APP_URL' && /^https?:\/\//i.test(configured)) {
+    return configured.replace(/\/+$/, '');
+  }
+  const rawProto = String(req.headers['x-forwarded-proto'] ?? req.protocol ?? 'http').split(',')[0].trim();
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  const rawHost = String(req.headers['x-forwarded-host'] ?? req.get('host') ?? 'localhost:3000').split(',')[0].trim();
+  const safeHost = rawHost.replace(/[^a-zA-Z0-9.:\-[\]]/g, '') || 'localhost:3000';
+  return `${proto}://${safeHost}`;
+}
+
+const eaFormParser = express.urlencoded({ extended: false, limit: '32kb' });
+
+const eaPollSchema = z.object({
+  token: z.string().max(256).optional(),
+  login: z.string().max(64).optional(),
+  server: z.string().max(120).optional(),
+  balance: z.coerce.number().finite().optional(),
+  equity: z.coerce.number().finite().optional(),
+  currency: z.string().max(16).optional(),
+  openTickets: z.coerce.number().int().min(0).max(5000).optional(),
+});
+
+const eaAckSchema = z.object({
+  token: z.string().max(256).optional(),
+  id: z.string().min(4).max(64),
+  ok: z.union([z.boolean(), z.string()]).transform((v) => v === true || v === '1' || v === 'true'),
+  ticket: z.union([z.string(), z.number()]).optional().transform((v) => (v !== undefined ? String(v) : undefined)),
+  price: z.coerce.number().finite().optional(),
+  message: z.string().max(240).optional(),
+});
+
+app.get('/api/mt5-ea/status', requireAdmin, (req, res) => {
+  res.json({
+    ...mt5Bridge.getStatus(),
+    serverUrl: resolvePublicBaseUrl(req),
+    token: mt5Bridge.getToken(),
+  });
+});
+
+app.post('/api/mt5-ea/rotate-token', requireAdmin, (req, res) => {
+  const result = mt5Bridge.rotateToken();
+  if (!result.ok) {
+    res.status(409).json({ error: result.error });
+    return;
+  }
+  res.json({
+    ...mt5Bridge.getStatus(),
+    serverUrl: resolvePublicBaseUrl(req),
+    token: result.token,
+  });
+});
+
+app.get('/api/mt5-ea/download', requireAdmin, (req, res) => {
+  const baseUrl = resolvePublicBaseUrl(req);
+  const source = buildMql5ExpertSource(baseUrl);
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="KestrelBridge.mq5"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(source);
+});
+
+app.post('/api/mt5-ea/poll', eaFormParser, (req, res) => {
+  const parsed = eaPollSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).type('text/plain').send('ERR|INVALID_PAYLOAD');
+    return;
+  }
+  if (!mt5Bridge.verifyRequestToken(req.headers.authorization, parsed.data.token)) {
+    res.status(401).type('text/plain').send('ERR|UNAUTHORIZED');
+    return;
+  }
+  mt5Bridge.recordHeartbeat({
+    login: parsed.data.login,
+    server: parsed.data.server,
+    balance: parsed.data.balance,
+    equity: parsed.data.equity,
+    currency: parsed.data.currency,
+    openTickets: parsed.data.openTickets,
+  });
+  const commands = mt5Bridge.pullPendingCommands(parsed.data.login);
+  const accept = String(req.headers.accept ?? '');
+  if (accept.includes('application/json') && !accept.includes('text/plain')) {
+    res.json({ ok: true, commands });
+    return;
+  }
+  res.type('text/plain').send(mt5Bridge.formatCommandsPipe(commands));
+});
+
+app.post('/api/mt5-ea/ack', eaFormParser, (req, res) => {
+  const parsed = eaAckSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid ack payload.' });
+    return;
+  }
+  if (!mt5Bridge.verifyRequestToken(req.headers.authorization, parsed.data.token)) {
+    res.status(401).json({ ok: false, error: 'Unauthorized.' });
+    return;
+  }
+  const matched = mt5Bridge.ackCommand({
+    id: parsed.data.id,
+    ok: parsed.data.ok,
+    ticket: parsed.data.ticket,
+    price: parsed.data.price,
+    message: parsed.data.message,
+  });
+  res.json({ ok: true, matched });
+});
+
 async function bootstrap(): Promise<void> {
   botEngine.startLoop();
 
@@ -755,6 +1154,34 @@ async function bootstrap(): Promise<void> {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8.3 still emits transport.connect(...) inside /@vite/client when middlewareMode has hmr:false.
+    // Skip only the HMR socket connect so all CSS/style/module helpers keep working with zero WS errors.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed?.code) {
+          next();
+          return;
+        }
+        const patched = transformed.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled */',
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;',
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("invoke was called before connect");',
+            'else return;',
+          );
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('application/javascript').send(patched);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {

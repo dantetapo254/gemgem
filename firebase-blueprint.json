@@ -292,6 +292,112 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ManagedAccount": {
+      "title": "ManagedAccount",
+      "description": "Admin-only encrypted/hashed backup of generated trader accounts so credentials, device locks, face templates, and biometrics survive server restarts.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "traderId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "assignedBroker": {
+          "type": "string",
+          "enum": ["paper", "binance", "bybit", "coinbase", "kraken", "okx", "exness", "deriv", "mt5", "mt4", "ic_markets", "pepperstone", "xm", "octafx", "oanda", "interactive_brokers"]
+        },
+        "passwordSalt": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 256
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "boundDeviceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "boundDeviceLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "boundAt": {
+          "type": "number"
+        },
+        "faceDescriptor": {
+          "type": "array",
+          "description": "64-dimensional normalized face descriptor vector."
+        },
+        "faceEnrolledAt": {
+          "type": "number"
+        },
+        "biometricCredential": {
+          "type": "object",
+          "description": "WebAuthn public key credential metadata bound to device."
+        },
+        "accountCreatedAt": {
+          "type": "number"
+        },
+        "lastActiveAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "traderId",
+        "displayName",
+        "notes",
+        "assignedBroker",
+        "passwordSalt",
+        "passwordHash",
+        "status",
+        "accountCreatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -310,6 +416,10 @@
     "/brokerProfiles/{profileId}": {
       "schema": { "$ref": "#/entities/BrokerProfile" },
       "description": "Non-secret brokerage routing metadata scoped strictly to ownerId."
+    },
+    "/managedAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/ManagedAccount" },
+      "description": "Admin-only durable backup of generated trader accounts scoped strictly to verified admin."
     }
   }
 }

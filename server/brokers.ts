@@ -1,17 +1,22 @@
 import crypto from 'node:crypto';
 import type { BrokerId, BrokerStatusInfo, TradeSide } from '../shared/types.ts';
 import { getInstrument, roundTo } from '../shared/types.ts';
+import { mt5Bridge } from './mt5Bridge.ts';
 
 export interface OrderExecutionRequest {
   broker: BrokerId;
   symbol: string;
   side: TradeSide;
   quantity: number;
+  lotSize?: number;
   referencePrice: number;
   stopLoss: number;
   takeProfit: number;
+  riskAmountUsd?: number;
   slippageBps: number;
   accountLogin?: string;
+  accountServer?: string;
+  accountPassword?: string;
 }
 
 export interface OrderExecutionResponse {
@@ -20,6 +25,583 @@ export interface OrderExecutionResponse {
   fillPrice: number;
   externalOrderId?: string;
   note: string;
+}
+
+export interface CloseOrderResponse {
+  ok: boolean;
+  note: string;
+}
+
+interface DerivAccountSummary {
+  accountId: string;
+  accountType: 'demo' | 'real' | string;
+  currency: string;
+  balance?: number;
+}
+
+const DERIV_API_BASE = 'https://api.derivws.com';
+
+const DERIV_SYMBOL_MAP: Record<string, string> = {
+  BTCUSDT: 'cryBTCUSD',
+  ETHUSDT: 'cryETHUSD',
+  EURUSD: 'frxEURUSD',
+  GBPUSD: 'frxGBPUSD',
+  USDJPY: 'frxUSDJPY',
+  XAUUSD: 'frxXAUUSD',
+};
+
+function normalizeDerivToken(raw: string): string {
+  return raw
+    .replace(/^['"]|['"]$/g, '')
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .trim()
+    .replace(/^pat_/i, 'pat_');
+}
+
+function normalizeDerivAppId(raw: string): string {
+  return raw.replace(/^['"]|['"]$/g, '').trim();
+}
+
+function redactDerivSecrets(text: string): string {
+  return text
+    .replace(/pat_[a-zA-Z0-9]+/gi, '[token]')
+    .replace(/otp=[a-zA-Z0-9._\-]+/gi, 'otp=[redacted]')
+    .trim();
+}
+
+async function resolveDerivAccount(
+  cleanToken: string,
+  cleanAppId: string,
+  preferredAccountId: string | undefined,
+  signal: AbortSignal,
+): Promise<{
+  ok: boolean;
+  status: number;
+  accounts: DerivAccountSummary[];
+  selected?: DerivAccountSummary;
+  errorDetail?: string;
+}> {
+  const res = await fetch(`${DERIV_API_BASE}/trading/v1/options/accounts`, {
+    headers: {
+      Authorization: `Bearer ${cleanToken}`,
+      'Deriv-App-ID': cleanAppId,
+    },
+    signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    let detail = '';
+    try {
+      const errJson = JSON.parse(errText) as {
+        message?: string;
+        error?: string | { message?: string };
+        errors?: { message?: string }[];
+      };
+      const rawMsg =
+        errJson.errors?.[0]?.message ||
+        errJson.message ||
+        (typeof errJson.error === 'string' ? errJson.error : errJson.error?.message) ||
+        '';
+      detail = redactDerivSecrets(rawMsg).slice(0, 140);
+    } catch {
+      detail = redactDerivSecrets(errText).slice(0, 140);
+    }
+    return { ok: false, status: res.status, accounts: [], errorDetail: detail };
+  }
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    data?: Record<string, unknown>[];
+    accounts?: Record<string, unknown>[];
+  };
+  const rawList = Array.isArray(payload.data)
+    ? payload.data
+    : Array.isArray(payload.accounts)
+      ? payload.accounts
+      : [];
+
+  const accounts: DerivAccountSummary[] = [];
+  for (const item of rawList) {
+    const accountId = String(item.account_id ?? item.id ?? '').trim();
+    if (!accountId) continue;
+    const rawType = String(item.account_type ?? item.type ?? '').toLowerCase();
+    const accountType = rawType || 'unknown';
+    const currency = String(item.currency ?? 'USD').trim() || 'USD';
+    const balNum = Number(item.balance);
+    accounts.push({
+      accountId,
+      accountType,
+      currency,
+      ...(Number.isFinite(balNum) ? { balance: balNum } : {}),
+    });
+  }
+
+  if (accounts.length === 0) {
+    return { ok: true, status: res.status, accounts: [] };
+  }
+
+  const envPreferred = process.env.DERIV_ACCOUNT_ID?.trim();
+  const candidates = [preferredAccountId?.trim(), envPreferred].filter(
+    (v): v is string => Boolean(v),
+  );
+  let selected: DerivAccountSummary | undefined;
+  for (const cand of candidates) {
+    const match = accounts.find((a) => a.accountId.toLowerCase() === cand.toLowerCase());
+    if (match) {
+      selected = match;
+      break;
+    }
+  }
+  if (!selected) {
+    selected = accounts[0];
+  }
+  return { ok: true, status: res.status, accounts, selected };
+}
+
+async function openDerivOtpWebSocket(
+  cleanToken: string,
+  cleanAppId: string,
+  accountId: string,
+  signal: AbortSignal,
+): Promise<{ ok: true; ws: WebSocket } | { ok: false; note: string }> {
+  const otpRes = await fetch(
+    `${DERIV_API_BASE}/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        'Deriv-App-ID': cleanAppId,
+      },
+      signal,
+    },
+  );
+  if (!otpRes.ok) {
+    const errText = await otpRes.text().catch(() => '');
+    const cleaned = redactDerivSecrets(errText).slice(0, 120);
+    return {
+      ok: false,
+      note: cleaned
+        ? `Deriv OTP request failed (HTTP ${otpRes.status}): ${cleaned}`
+        : `Deriv OTP request failed (HTTP ${otpRes.status}).`,
+    };
+  }
+  const otpJson = (await otpRes.json().catch(() => ({}))) as {
+    data?: { url?: string; otp?: string };
+    url?: string;
+  };
+  const wsUrl = otpJson.data?.url ?? otpJson.url ?? '';
+  if (!wsUrl || !wsUrl.startsWith('wss://api.derivws.com/')) {
+    return { ok: false, note: 'Deriv OTP did not return a valid trading WebSocket URL.' };
+  }
+
+  return await new Promise<{ ok: true; ws: WebSocket } | { ok: false; note: string }>((resolve) => {
+    let settled = false;
+    const ws = new WebSocket(wsUrl);
+    const openTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.close();
+      } catch {
+        // ignore close errors
+      }
+      resolve({ ok: false, note: 'Deriv trading WebSocket timed out while opening.' });
+    }, 5000);
+
+    ws.addEventListener('open', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(openTimer);
+      resolve({ ok: true, ws });
+    });
+    ws.addEventListener('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(openTimer);
+      resolve({ ok: false, note: 'Deriv trading WebSocket connection failed.' });
+    });
+    ws.addEventListener('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(openTimer);
+      resolve({ ok: false, note: 'Deriv trading WebSocket closed before ready.' });
+    });
+  });
+}
+
+function derivWsCall<T = Record<string, unknown>>(
+  ws: WebSocket,
+  payload: Record<string, unknown>,
+  reqId: number,
+  timeoutMs = 6000,
+): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('message', onMessage);
+      ws.removeEventListener('close', onClose);
+      ws.removeEventListener('error', onError);
+    };
+    const finish = (result: { ok: true; data: T } | { ok: false; error: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const onMessage = (evt: MessageEvent) => {
+      try {
+        const msg = JSON.parse(String(evt.data)) as {
+          req_id?: number;
+          error?: { message?: string; code?: string };
+        } & T;
+        if (msg.req_id !== undefined && msg.req_id !== reqId) return;
+        if (msg.error) {
+          finish({ ok: false, error: redactDerivSecrets(msg.error.message || msg.error.code || 'Deriv rejected request.') });
+          return;
+        }
+        finish({ ok: true, data: msg });
+      } catch {
+        // ignore non-JSON frames
+      }
+    };
+    const onClose = () => finish({ ok: false, error: 'Deriv WebSocket closed unexpectedly.' });
+    const onError = () => finish({ ok: false, error: 'Deriv WebSocket error during request.' });
+    const timer = setTimeout(() => finish({ ok: false, error: 'Deriv WebSocket request timed out.' }), timeoutMs);
+
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('close', onClose);
+    ws.addEventListener('error', onError);
+    try {
+      ws.send(JSON.stringify({ ...payload, req_id: reqId }));
+    } catch {
+      finish({ ok: false, error: 'Failed to send order frame to Deriv WebSocket.' });
+    }
+  });
+}
+
+async function executeDerivOrder(
+  req: OrderExecutionRequest,
+  simulatedFill: number,
+  priceDecimals: number,
+): Promise<OrderExecutionResponse> {
+  const rawToken = process.env.DERIV_API_TOKEN?.trim();
+  const rawAppId = process.env.DERIV_APP_ID?.trim();
+  if (!rawToken || !rawAppId) {
+    return {
+      ok: true,
+      executedBroker: 'paper',
+      fillPrice: simulatedFill,
+      externalOrderId: `SIM-DERIV-${Date.now().toString(36).toUpperCase()}`,
+      note: 'DERIV_APP_ID / DERIV_API_TOKEN unset — executed safely on paper desk.',
+    };
+  }
+
+  const derivSymbol = DERIV_SYMBOL_MAP[req.symbol];
+  if (!derivSymbol) {
+    return {
+      ok: false,
+      executedBroker: 'deriv',
+      fillPrice: simulatedFill,
+      note: `Symbol ${req.symbol} is not mapped for Deriv execution. Switch watchlist to BTCUSDT, ETHUSDT, EURUSD, GBPUSD, USDJPY, or XAUUSD.`,
+    };
+  }
+
+  const cleanToken = normalizeDerivToken(rawToken);
+  const cleanAppId = normalizeDerivAppId(rawAppId);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  let ws: WebSocket | null = null;
+
+  try {
+    const resolved = await resolveDerivAccount(cleanToken, cleanAppId, req.accountLogin, controller.signal);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        executedBroker: 'deriv',
+        fillPrice: simulatedFill,
+        note: resolved.errorDetail
+          ? `Deriv auth failed (HTTP ${resolved.status}): ${resolved.errorDetail}`
+          : `Deriv auth failed (HTTP ${resolved.status}).`,
+      };
+    }
+    if (!resolved.selected) {
+      return {
+        ok: false,
+        executedBroker: 'deriv',
+        fillPrice: simulatedFill,
+        note: 'No Deriv options trading account found for this API token.',
+      };
+    }
+
+    const account = resolved.selected;
+    const wsOpened = await openDerivOtpWebSocket(cleanToken, cleanAppId, account.accountId, controller.signal);
+    if (!wsOpened.ok) {
+      return {
+        ok: false,
+        executedBroker: 'deriv',
+        fillPrice: simulatedFill,
+        note: wsOpened.note,
+      };
+    }
+    ws = wsOpened.ws;
+
+    const contractType = req.side === 'LONG' ? 'MULTUP' : 'MULTDOWN';
+
+    // Inspect available multiplier range so we always submit a valid multiplier for the asset
+    let multiplier = req.symbol.startsWith('BTC') || req.symbol.startsWith('ETH') ? 20 : 100;
+    const cfRes = await derivWsCall<{
+      contracts_for?: {
+        available?: {
+          contract_type?: string;
+          multiplier_range?: number[];
+          min_contract_duration?: string;
+        }[];
+      };
+    }>(ws, { contracts_for: derivSymbol }, 1, 4500);
+
+    if (cfRes.ok) {
+      const avail = cfRes.data.contracts_for?.available ?? [];
+      const multEntry = avail.find((c) => c.contract_type === contractType);
+      if (multEntry && Array.isArray(multEntry.multiplier_range) && multEntry.multiplier_range.length > 0) {
+        const range = multEntry.multiplier_range.filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+        if (range.length > 0 && !range.includes(multiplier)) {
+          multiplier = range[Math.floor(range.length / 2)];
+        }
+      } else if (avail.length > 0 && !multEntry) {
+        return {
+          ok: false,
+          executedBroker: 'deriv',
+          fillPrice: simulatedFill,
+          note: `Deriv ${contractType} multipliers are currently unavailable for ${derivSymbol} (market may be closed).`,
+        };
+      }
+    }
+
+    const baseRiskUsd = req.riskAmountUsd && req.riskAmountUsd > 0
+      ? req.riskAmountUsd
+      : Math.abs(req.referencePrice - req.stopLoss) * req.quantity;
+    const cappedStake = Math.min(
+      Math.max(Number.isFinite(baseRiskUsd) && baseRiskUsd > 0 ? baseRiskUsd : 10, 1),
+      account.balance && account.balance > 1 ? Math.min(account.balance * 0.25, 100) : 100,
+    );
+    const stake = roundTo(cappedStake, 2);
+
+    const stopDistPct = req.referencePrice > 0 ? Math.abs(req.referencePrice - req.stopLoss) / req.referencePrice : 0.005;
+    const tpDistPct = req.referencePrice > 0 ? Math.abs(req.takeProfit - req.referencePrice) / req.referencePrice : 0.01;
+    const rawSlUsd = stake * stopDistPct * multiplier;
+    const rawTpUsd = stake * tpDistPct * multiplier;
+    const stopLossUsd = roundTo(Math.min(Math.max(rawSlUsd, Math.min(1, stake * 0.5)), stake * 0.95), 2);
+    const takeProfitUsd = roundTo(Math.max(rawTpUsd, Math.max(stopLossUsd * 1.2, 0.5)), 2);
+
+    const buyRes = await derivWsCall<{
+      buy?: {
+        contract_id?: number | string;
+        buy_price?: number;
+        entry_spot?: number;
+        longcode?: string;
+        balance_after?: number;
+      };
+    }>(
+      ws,
+      {
+        buy: 1,
+        price: stake,
+        parameters: {
+          amount: stake,
+          basis: 'stake',
+          contract_type: contractType,
+          currency: account.currency,
+          underlying_symbol: derivSymbol,
+          multiplier,
+          limit_order: {
+            stop_loss: stopLossUsd,
+            take_profit: takeProfitUsd,
+          },
+        },
+      },
+      2,
+      7000,
+    );
+
+    if (!buyRes.ok || !buyRes.data.buy?.contract_id) {
+      return {
+        ok: false,
+        executedBroker: 'deriv',
+        fillPrice: simulatedFill,
+        note: buyRes.ok
+          ? 'Deriv did not return a contract ID for this order.'
+          : `Deriv rejected ${contractType} ${derivSymbol}: ${buyRes.error}`,
+      };
+    }
+
+    const buy = buyRes.data.buy;
+    const entrySpot = Number(buy.entry_spot);
+    const fillPrice = Number.isFinite(entrySpot) && entrySpot > 0 ? roundTo(entrySpot, priceDecimals) : simulatedFill;
+    const balText = Number.isFinite(Number(buy.balance_after))
+      ? ` · Bal ${Number(buy.balance_after).toFixed(2)} ${account.currency}`
+      : '';
+
+    return {
+      ok: true,
+      executedBroker: 'deriv',
+      fillPrice,
+      externalOrderId: `DRV-${account.accountId}-${buy.contract_id}`,
+      note: `Executed ${account.accountType.toUpperCase()} ${contractType} x${multiplier} ${derivSymbol} on Deriv (${account.accountId}) · Stake ${stake.toFixed(2)} ${account.currency}${balText}.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      executedBroker: 'deriv',
+      fillPrice: simulatedFill,
+      note: 'Deriv execution request timed out or network failed.',
+    };
+  } finally {
+    clearTimeout(timer);
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+const MT_EA_BROKERS = new Set<BrokerId>([
+  'mt5',
+  'mt4',
+  'exness',
+  'ic_markets',
+  'pepperstone',
+  'xm',
+  'octafx',
+]);
+
+function computeMt5Lots(req: OrderExecutionRequest): number {
+  if (typeof req.lotSize === 'number' && Number.isFinite(req.lotSize) && req.lotSize > 0) {
+    return roundTo(Math.min(Math.max(req.lotSize, 0.01), 10), 2);
+  }
+  const spec = getInstrument(req.symbol);
+  if (spec?.assetClass === 'forex') {
+    const lots = req.quantity / 100_000;
+    return roundTo(Math.min(Math.max(lots, 0.01), 10), 2);
+  }
+  if (spec?.assetClass === 'metal') {
+    const lots = req.quantity / 100;
+    return roundTo(Math.min(Math.max(lots, 0.01), 5), 2);
+  }
+  return roundTo(Math.min(Math.max(req.quantity, 0.01), 5), 2);
+}
+
+async function executeEaOrder(
+  req: OrderExecutionRequest,
+  simulatedFill: number,
+  priceDecimals: number,
+): Promise<OrderExecutionResponse> {
+  const volume = computeMt5Lots(req);
+  const result = await mt5Bridge.enqueueOrder({
+    symbol: req.symbol,
+    side: req.side,
+    volume,
+    stopLoss: req.stopLoss,
+    takeProfit: req.takeProfit,
+    accountLogin: req.accountLogin,
+  });
+  if (!result.ok) {
+    return {
+      ok: false,
+      executedBroker: req.broker,
+      fillPrice: simulatedFill,
+      note: result.message,
+    };
+  }
+  const fillPrice = result.price ? roundTo(result.price, priceDecimals) : simulatedFill;
+  const ticket = result.ticket && result.ticket !== '0' ? result.ticket : undefined;
+  return {
+    ok: true,
+    executedBroker: req.broker,
+    fillPrice,
+    externalOrderId: ticket ? `EA-${ticket}` : undefined,
+    note: `${result.message} (via KestrelBridge EA)`,
+  };
+}
+
+async function closeEaOrder(
+  externalOrderId: string,
+  accountLogin?: string,
+): Promise<CloseOrderResponse> {
+  const match = /^EA-(\d+)$/.exec(externalOrderId);
+  if (!match) {
+    return { ok: false, note: 'Unrecognized MT5 EA ticket reference.' };
+  }
+  const ticket = Number(match[1]);
+  const res = await mt5Bridge.enqueueClose(ticket, accountLogin);
+  return { ok: res.ok, note: res.message };
+}
+
+export async function closeBrokerOrder(
+  broker: BrokerId,
+  externalOrderId: string | undefined,
+  accountLogin?: string,
+): Promise<CloseOrderResponse> {
+  if (externalOrderId && externalOrderId.startsWith('EA-')) {
+    return closeEaOrder(externalOrderId, accountLogin);
+  }
+  if (broker !== 'deriv' || !externalOrderId || !externalOrderId.startsWith('DRV-')) {
+    return { ok: true, note: 'No remote contract close required.' };
+  }
+  const match = /^DRV-([A-Za-z0-9]+)-(\d+)$/.exec(externalOrderId);
+  if (!match) {
+    return { ok: false, note: 'Unrecognized Deriv contract reference.' };
+  }
+  const [, accountId, contractIdStr] = match;
+  const rawToken = process.env.DERIV_API_TOKEN?.trim();
+  const rawAppId = process.env.DERIV_APP_ID?.trim();
+  if (!rawToken || !rawAppId) {
+    return { ok: false, note: 'Deriv credentials unset; close contract manually in Deriv.' };
+  }
+
+  const cleanToken = normalizeDerivToken(rawToken);
+  const cleanAppId = normalizeDerivAppId(rawAppId);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  let ws: WebSocket | null = null;
+  try {
+    const wsOpened = await openDerivOtpWebSocket(cleanToken, cleanAppId, accountId || accountLogin || '', controller.signal);
+    if (!wsOpened.ok) {
+      return { ok: false, note: wsOpened.note };
+    }
+    ws = wsOpened.ws;
+    const sellRes = await derivWsCall<{ sell?: { contract_id?: number; sold_for?: number } }>(
+      ws,
+      { sell: Number(contractIdStr), price: 0 },
+      1,
+      6000,
+    );
+    if (!sellRes.ok) {
+      return { ok: false, note: `Deriv close failed (#${contractIdStr}): ${sellRes.error}` };
+    }
+    const soldFor = Number(sellRes.data.sell?.sold_for);
+    return {
+      ok: true,
+      note: Number.isFinite(soldFor)
+        ? `Closed Deriv contract #${contractIdStr} (sold for ${soldFor.toFixed(2)}).`
+        : `Closed Deriv contract #${contractIdStr}.`,
+    };
+  } catch {
+    return { ok: false, note: `Deriv close timed out for contract #${contractIdStr}.` };
+  } finally {
+    clearTimeout(timer);
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
 }
 
 function isSafeBridgeUrl(rawUrl: string | undefined): URL | null {
@@ -53,15 +635,17 @@ export function getBrokerStatuses(): BrokerStatusInfo[] {
   const krakenCfg = Boolean(process.env.KRAKEN_API_KEY?.trim() && process.env.KRAKEN_API_SECRET?.trim());
   const okxCfg = Boolean(process.env.OKX_API_KEY?.trim() && process.env.OKX_API_SECRET?.trim() && process.env.OKX_PASSPHRASE?.trim());
 
-  const exnessCfg = Boolean(isSafeBridgeUrl(process.env.EXNESS_BRIDGE_URL) && process.env.EXNESS_API_TOKEN?.trim());
-  const derivCfg = Boolean(process.env.DERIV_API_TOKEN?.trim() && process.env.DERIV_APP_ID?.trim());
+  const eaOnline = mt5Bridge.isOnline();
 
-  const mt5Cfg = Boolean(isSafeBridgeUrl(process.env.MT5_BRIDGE_URL) && process.env.MT5_API_TOKEN?.trim());
-  const mt4Cfg = Boolean(isSafeBridgeUrl(process.env.MT4_BRIDGE_URL) && process.env.MT4_API_TOKEN?.trim());
-  const icCfg = Boolean(isSafeBridgeUrl(process.env.IC_MARKETS_BRIDGE_URL) && process.env.IC_MARKETS_API_TOKEN?.trim());
-  const pepperCfg = Boolean(isSafeBridgeUrl(process.env.PEPPERSTONE_BRIDGE_URL) && process.env.PEPPERSTONE_API_TOKEN?.trim());
-  const xmCfg = Boolean(isSafeBridgeUrl(process.env.XM_BRIDGE_URL) && process.env.XM_API_TOKEN?.trim());
-  const octaCfg = Boolean(isSafeBridgeUrl(process.env.OCTAFX_BRIDGE_URL) && process.env.OCTAFX_API_TOKEN?.trim());
+  const exnessCfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.EXNESS_BRIDGE_URL) && process.env.EXNESS_API_TOKEN?.trim());
+  const derivCfg = eaOnline || Boolean(process.env.DERIV_API_TOKEN?.trim() && process.env.DERIV_APP_ID?.trim());
+
+  const mt5Cfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.MT5_BRIDGE_URL) && process.env.MT5_API_TOKEN?.trim());
+  const mt4Cfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.MT4_BRIDGE_URL) && process.env.MT4_API_TOKEN?.trim());
+  const icCfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.IC_MARKETS_BRIDGE_URL) && process.env.IC_MARKETS_API_TOKEN?.trim());
+  const pepperCfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.PEPPERSTONE_BRIDGE_URL) && process.env.PEPPERSTONE_API_TOKEN?.trim());
+  const xmCfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.XM_BRIDGE_URL) && process.env.XM_API_TOKEN?.trim());
+  const octaCfg = eaOnline || Boolean(isSafeBridgeUrl(process.env.OCTAFX_BRIDGE_URL) && process.env.OCTAFX_API_TOKEN?.trim());
 
   const oandaCfg = Boolean(process.env.OANDA_API_TOKEN?.trim() && process.env.OANDA_ACCOUNT_ID?.trim());
   const oandaPractice = process.env.OANDA_PRACTICE !== 'false';
@@ -460,19 +1044,21 @@ export async function routeBrokerOrder(req: OrderExecutionRequest): Promise<Orde
     }
   }
 
-  // Generic HTTPS Bearer bridge (Exness, MT5, MT4, IC Markets, Pepperstone, XM, OctaFX, IBKR)
+  // Custom HTTPS Bearer bridge or free MT5 Expert Advisor HTTP bridge (Exness, MT5, MT4, IC Markets, Pepperstone, XM, OctaFX, IBKR)
   const bridgeMeta = BRIDGE_ENV_MAP[req.broker];
   if (bridgeMeta) {
     const bridgeUrl = isSafeBridgeUrl(process.env[bridgeMeta.urlEnv]);
     const token = process.env[bridgeMeta.tokenEnv]?.trim();
     const accountId = process.env[bridgeMeta.accountEnv]?.trim();
     if (!bridgeUrl || !token) {
+      if (MT_EA_BROKERS.has(req.broker)) {
+        return executeEaOrder(req, simulatedFill, priceDecimals);
+      }
       return {
-        ok: true,
-        executedBroker: 'paper',
+        ok: false,
+        executedBroker: req.broker,
         fillPrice: simulatedFill,
-        externalOrderId: `SIM-${req.broker.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-        note: `${bridgeMeta.label} bridge secrets unset — executed safely on paper desk.`,
+        note: `${bridgeMeta.label} requires ${bridgeMeta.urlEnv} and ${bridgeMeta.tokenEnv} in server Secrets.`,
       };
     }
     const controller = new AbortController();
@@ -484,6 +1070,7 @@ export async function routeBrokerOrder(req: OrderExecutionRequest): Promise<Orde
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           accountId: req.accountLogin || accountId || 'default',
+          server: req.accountServer,
           broker: req.broker,
           symbol: req.symbol,
           side: req.side === 'LONG' ? 'BUY' : 'SELL',
@@ -511,13 +1098,22 @@ export async function routeBrokerOrder(req: OrderExecutionRequest): Promise<Orde
     }
   }
 
-  // Deriv / Coinbase / Kraken / OKX safe paper fallback when live API secrets unset
+  // Deriv: use Deriv API v1 OTP WebSocket when configured, or free MT5 EA bridge if polling
+  if (req.broker === 'deriv') {
+    const hasDerivEnv = Boolean(process.env.DERIV_API_TOKEN?.trim() && process.env.DERIV_APP_ID?.trim());
+    if (!hasDerivEnv && mt5Bridge.isOnline()) {
+      return executeEaOrder(req, simulatedFill, priceDecimals);
+    }
+    return executeDerivOrder(req, simulatedFill, priceDecimals);
+  }
+
+  // Coinbase / Kraken / OKX safe paper fallback when live API adapters are unset
   return {
     ok: true,
     executedBroker: 'paper',
     fillPrice: simulatedFill,
     externalOrderId: `SIM-${req.broker.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-    note: `${req.broker.toUpperCase()} live secrets unset — executed safely on paper desk.`,
+    note: `${req.broker.toUpperCase()} live execution adapter not yet active — executed safely on paper desk.`,
   };
 }
 
@@ -563,25 +1159,19 @@ async function testDerivApi(
       };
     }
 
-    const authRes = await fetch('https://api.derivws.com/trading/v1/options/accounts', {
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        'Deriv-App-ID': appId,
-      },
-      signal: controller.signal,
-    });
+    const cleanToken = normalizeDerivToken(apiToken);
+    const cleanAppId = normalizeDerivAppId(appId);
+    const resolved = await resolveDerivAccount(cleanToken, cleanAppId, undefined, controller.signal);
 
-    if (authRes.ok) {
-      const payload = (await authRes.json().catch(() => ({}))) as {
-        data?: unknown[];
-        accounts?: unknown[];
-      };
-      const list = Array.isArray(payload.data)
-        ? payload.data
-        : Array.isArray(payload.accounts)
-          ? payload.accounts
-          : [];
-      const countNote = list.length > 0 ? ` (${list.length} account${list.length === 1 ? '' : 's'} ready)` : '';
+    if (resolved.ok) {
+      const sel = resolved.selected;
+      const acctNote = sel
+        ? ` · ${sel.accountType.toUpperCase()} ${sel.accountId}${sel.balance !== undefined ? ` (${sel.balance.toFixed(2)} ${sel.currency})` : ''}`
+        : '';
+      const countNote =
+        resolved.accounts.length > 0
+          ? ` (${resolved.accounts.length} account${resolved.accounts.length === 1 ? '' : 's'} ready${acctNote})`
+          : '';
       return {
         broker: 'deriv',
         reachable: true,
@@ -592,13 +1182,20 @@ async function testDerivApi(
       };
     }
 
+    const detail = resolved.errorDetail ?? '';
+    const formatHint = /invalid token format/i.test(detail)
+      ? ' DERIV_API_TOKEN must be a Deriv Personal Access Token starting with pat_ (no extra text or spaces).'
+      : '';
+
     return {
       broker: 'deriv',
       reachable: true,
       configured,
       mode,
       latencyMs: Date.now() - started,
-      message: `Deriv API reachable (health OK), but DERIV_API_TOKEN/DERIV_APP_ID returned HTTP ${authRes.status}.`,
+      message: detail
+        ? `Deriv rejected credentials (HTTP ${resolved.status}): ${detail}.${formatHint}`
+        : `Deriv API reachable (health OK), but DERIV_API_TOKEN/DERIV_APP_ID returned HTTP ${resolved.status}.`,
     };
   } catch {
     return {
@@ -635,6 +1232,18 @@ export async function testBrokerConnectivity(broker: BrokerId): Promise<{
   if (broker === 'deriv') {
     const appId = process.env.DERIV_APP_ID?.trim() || undefined;
     const apiToken = process.env.DERIV_API_TOKEN?.trim() || undefined;
+    if (!appId && !apiToken && mt5Bridge.isOnline()) {
+      const ea = mt5Bridge.getStatus();
+      const balText = ea.balance !== null ? ` · Bal ${ea.balance.toFixed(2)} ${ea.currency ?? ''}`.trimEnd() : '';
+      return {
+        broker,
+        reachable: true,
+        configured: true,
+        mode: 'live',
+        latencyMs: ea.lastLatencyMs ?? Date.now() - started,
+        message: `Connected via KestrelBridge MT5 EA (${ea.accountLogin ?? 'MT5'}${ea.server ? ` · ${ea.server}` : ''}${balText}).`,
+      };
+    }
     return testDerivApi(appId, apiToken, status.configured, status.executionMode, started);
   }
 
@@ -642,6 +1251,28 @@ export async function testBrokerConnectivity(broker: BrokerId): Promise<{
   const bridgeMeta = BRIDGE_ENV_MAP[broker];
   if (bridgeMeta) {
     const u = isSafeBridgeUrl(process.env[bridgeMeta.urlEnv]);
+    if (!u && MT_EA_BROKERS.has(broker)) {
+      const ea = mt5Bridge.getStatus();
+      if (ea.online) {
+        const balText = ea.balance !== null ? ` · Bal ${ea.balance.toFixed(2)} ${ea.currency ?? ''}`.trimEnd() : '';
+        return {
+          broker,
+          reachable: true,
+          configured: true,
+          mode: 'live',
+          latencyMs: ea.lastLatencyMs ?? Date.now() - started,
+          message: `Connected via KestrelBridge MT5 EA (${ea.accountLogin ?? 'MT5'}${ea.server ? ` · ${ea.server}` : ''}${balText}).`,
+        };
+      }
+      return {
+        broker,
+        reachable: false,
+        configured: false,
+        mode: 'paper',
+        latencyMs: Date.now() - started,
+        message: 'Waiting for KestrelBridge.mq5 EA heartbeat. Download the EA in Brokerages and attach it to an MT5 chart.',
+      };
+    }
     pingUrl = u ? new URL('/v1/health', u).toString() : null;
   } else if (broker === 'binance') {
     pingUrl = process.env.BINANCE_TESTNET !== 'false'

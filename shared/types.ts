@@ -21,7 +21,9 @@ export type StrategyId =
   | 'ema_adx_trend'
   | 'rsi_bollinger_mr'
   | 'donchian_breakout'
-  | 'vwap_macd_reclaim';
+  | 'vwap_macd_reclaim'
+  | 'dual_side_hedge'
+  | 'scalp_hedge';
 
 export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h';
 
@@ -44,6 +46,7 @@ export interface AuthSessionUser {
   deviceId: string | null;
   deviceLabel: string | null;
   faceEnrolled: boolean;
+  biometricEnrolled: boolean;
 }
 
 export interface ManagedTraderSummary {
@@ -58,16 +61,46 @@ export interface ManagedTraderSummary {
   boundDeviceLabel: string | null;
   boundAt: number | null;
   faceEnrolled: boolean;
+  biometricEnrolled: boolean;
   isOnline: boolean;
   lastActiveAt: number | null;
   sessionStartedAt: number | null;
   createdAt: number;
 }
 
+export interface BiometricCredentialSnapshot {
+  credentialId: string;
+  publicKeySpki: string;
+  signCount: number;
+  deviceId: string;
+  createdAt: number;
+}
+
+export interface ManagedAccountSnapshot {
+  id: string;
+  traderId: string;
+  displayName: string;
+  email?: string;
+  notes: string;
+  assignedBroker: BrokerId;
+  passwordSalt: string;
+  passwordHash: string;
+  status: 'active' | 'suspended';
+  boundDeviceId: string | null;
+  boundDeviceLabel: string | null;
+  boundAt: number | null;
+  faceDescriptor: number[] | null;
+  faceEnrolledAt: number | null;
+  biometricCredential: BiometricCredentialSnapshot | null;
+  createdAt: number;
+  lastActiveAt: number | null;
+}
+
 export interface LinkedBrokerAccountSummary {
   id: string;
   broker: BrokerId;
   loginMasked: string;
+  server?: string;
   isActive: boolean;
   bridgeConfigured: boolean;
   needsReconnect: boolean;
@@ -121,6 +154,9 @@ export interface RiskConfig {
   moveToBreakevenAt1R: boolean;
   slippageBps: number;
   commissionPct: number;
+  fixedLotSize: number;
+  scalpFastExitEnabled: boolean;
+  scalpTargetUsd: number;
 }
 
 export interface StrategyParameters {
@@ -156,6 +192,21 @@ export interface StrategyParameters {
     macdSignal: number;
     vwapLookback: number;
   };
+  dual_side_hedge: {
+    autoOpenBoth: boolean;
+    hedgeTriggerAtr: number;
+    hedgeLotRatio: number;
+    stopLossAtr: number;
+    takeProfitAtr: number;
+  };
+  scalp_hedge: {
+    fastEma: number;
+    slowEma: number;
+    zoneAtr: number;
+    recoveryMultiplier: number;
+    basketTargetPct: number;
+    maxLayers: number;
+  };
 }
 
 export interface StrategyMeta {
@@ -190,6 +241,7 @@ export interface OpenPosition {
   strategyId: StrategyId | 'manual';
   side: TradeSide;
   quantity: number;
+  lotSize?: number;
   entryPrice: number;
   currentPrice: number;
   initialStopLoss: number;
@@ -479,6 +531,34 @@ export const STRATEGY_CATALOG: StrategyMeta[] = [
     typicalWinRate: '48% – 56%',
     avgRewardRisk: '1.9R – 2.4R',
   },
+  {
+    id: 'dual_side_hedge',
+    name: 'Dual-Side Auto Hedge',
+    category: 'Hedging',
+    summary: 'Opens opposing Long and Short legs on the same instrument — simultaneously or on adverse ATR excursion — to cap directional drawdown and harvest swings.',
+    bestRegime: 'Volatile, choppy & two-way FX, gold & crypto markets',
+    rules: [
+      'When Auto-Open Both Legs is enabled, immediately opens paired Long and Short positions on each watched symbol with independent ATR stops and targets.',
+      'When triggered mode is used, opens the momentum leg first and automatically deploys an opposing hedge leg if price moves against the entry by Hedge Trigger ATR.',
+      'Hedge Lot Ratio scales the opposing leg relative to base risk; each leg manages its own breakeven and trailing stop ratchet.',
+    ],
+    typicalWinRate: '58% – 70%',
+    avgRewardRisk: '1.2R – 1.8R',
+  },
+  {
+    id: 'scalp_hedge',
+    name: 'Scalping Hedge (Zone Recovery)',
+    category: 'Scalping Hedge',
+    summary: 'Popular zone-recovery scalp method: enters fast micro-momentum scalps, deploys opposite hedge recovery legs when price enters the adverse ATR zone, and closes the basket together at target profit.',
+    bestRegime: '1m – 15m volatile FX, XAUUSD & crypto sessions',
+    rules: [
+      'Opens an initial fast scalp leg aligned with EMA(fast) vs EMA(slow) micro-trend momentum.',
+      'If price moves against the leg by Zone Width × ATR, automatically opens a hedged opposite leg scaled by the Recovery Multiplier (capped safely for risk control).',
+      'Continuously sums open P&L across the symbol’s legs and closes the entire basket once combined profit hits Basket Target %.',
+    ],
+    typicalWinRate: '68% – 82%',
+    avgRewardRisk: 'Basket Exit',
+  },
 ];
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
@@ -486,13 +566,16 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   rewardToRisk: 2.0,
   maxDailyLossPct: 3.0,
   maxDrawdownPct: 10.0,
-  maxOpenPositions: 4,
+  maxOpenPositions: 6,
   maxAssetExposurePct: 35,
   atrStopMultiplier: 1.6,
   trailingStopEnabled: true,
   moveToBreakevenAt1R: true,
   slippageBps: 4,
   commissionPct: 0.06,
+  fixedLotSize: 0.1,
+  scalpFastExitEnabled: true,
+  scalpTargetUsd: 2.0,
 };
 
 export const DEFAULT_STRATEGY_PARAMS: StrategyParameters = {
@@ -527,6 +610,21 @@ export const DEFAULT_STRATEGY_PARAMS: StrategyParameters = {
     macdSlow: 26,
     macdSignal: 9,
     vwapLookback: 24,
+  },
+  dual_side_hedge: {
+    autoOpenBoth: true,
+    hedgeTriggerAtr: 0.9,
+    hedgeLotRatio: 1.0,
+    stopLossAtr: 2.2,
+    takeProfitAtr: 1.8,
+  },
+  scalp_hedge: {
+    fastEma: 5,
+    slowEma: 13,
+    zoneAtr: 0.8,
+    recoveryMultiplier: 1.4,
+    basketTargetPct: 0.6,
+    maxLayers: 4,
   },
 };
 

@@ -416,6 +416,46 @@ export function evaluateStrategyAtIndex(
       strength = Math.round(Math.abs(pos - 50));
       reason = `Range position ${pos.toFixed(0)}% of ${p.channelPeriod}-bar channel; volume ${relVol.toFixed(2)}× avg.`;
     }
+  } else if (strategyId === 'dual_side_hedge') {
+    const p = params.dual_side_hedge;
+    const fast = calcEMA(closes, 9);
+    const slow = calcEMA(closes, 21);
+    const fNow = fast[idx];
+    const sNow = slow[idx];
+    const bullBias = fNow >= sNow;
+    direction = bullBias ? 'LONG' : 'SHORT';
+    strength = Math.min(92, Math.round(68 + Math.min(20, (Math.abs(fNow - sNow) / Math.max(atr, 1e-6)) * 14)));
+    indicators = {
+      ema9: roundTo(fNow, decimals),
+      ema21: roundTo(sNow, decimals),
+      triggerAtr: p.hedgeTriggerAtr,
+      lotRatio: p.hedgeLotRatio,
+      atr: roundTo(atr, decimals),
+    };
+    reason = p.autoOpenBoth
+      ? `Auto-hedge armed: paired LONG + SHORT legs (${p.hedgeLotRatio.toFixed(2)}× ratio · SL ${p.stopLossAtr}× / TP ${p.takeProfitAtr}× ATR).`
+      : `Bias ${direction} (${p.hedgeTriggerAtr.toFixed(1)}× ATR adverse hedge trigger · ${p.hedgeLotRatio.toFixed(2)}× ratio).`;
+  } else if (strategyId === 'scalp_hedge') {
+    const p = params.scalp_hedge;
+    const fast = calcEMA(closes, p.fastEma);
+    const slow = calcEMA(closes, p.slowEma);
+    const fNow = fast[idx];
+    const sNow = slow[idx];
+    const rsi = calcRSI(closes, 7);
+    const rNow = Number.isFinite(rsi[idx]) ? rsi[idx] : 50;
+    const bull = fNow >= sNow && rNow >= 46;
+    const bear = fNow < sNow && rNow <= 54;
+    direction = bull ? 'LONG' : bear ? 'SHORT' : fNow >= sNow ? 'LONG' : 'SHORT';
+    strength = Math.min(95, Math.round(70 + Math.min(20, Math.abs(rNow - 50) * 0.7)));
+    indicators = {
+      [`ema${p.fastEma}`]: roundTo(fNow, decimals),
+      [`ema${p.slowEma}`]: roundTo(sNow, decimals),
+      rsi7: roundTo(rNow, 1),
+      zoneAtr: p.zoneAtr,
+      mult: p.recoveryMultiplier,
+      atr: roundTo(atr, decimals),
+    };
+    reason = `Scalp hedge bias ${direction} · zone ${p.zoneAtr}× ATR · ${p.recoveryMultiplier.toFixed(2)}× recovery · +${p.basketTargetPct.toFixed(2)}% basket TP.`;
   } else {
     const p = params.vwap_macd_reclaim;
     const vwap = calcRollingVWAP(candles.slice(0, idx + 1), p.vwapLookback);
@@ -457,7 +497,15 @@ export function evaluateStrategyAtIndex(
   }
 
   const sideForLevels = direction === 'SHORT' ? 'SHORT' : 'LONG';
-  const levels = calculateStopAndTarget(sideForLevels, current.close, atr, risk, decimals);
+  const effectiveRisk =
+    strategyId === 'dual_side_hedge'
+      ? {
+          ...risk,
+          atrStopMultiplier: params.dual_side_hedge.stopLossAtr,
+          rewardToRisk: params.dual_side_hedge.takeProfitAtr / Math.max(params.dual_side_hedge.stopLossAtr, 0.2),
+        }
+      : risk;
+  const levels = calculateStopAndTarget(sideForLevels, current.close, atr, effectiveRisk, decimals);
 
   return {
     symbol,
@@ -497,24 +545,43 @@ export function runBacktest(
   let dailyStartEquity = initialCapital;
   let lastDayKey = '';
   let haltReason: string | null = null;
-  let openPos: OpenPosition | null = null;
+  let openPositions: OpenPosition[] = [];
   const trades: ClosedTrade[] = [];
   const equityCurve: { time: number; equity: number; price: number; drawdownPct: number }[] = [];
+  const isHedgeStrategy = strategyId === 'dual_side_hedge' || strategyId === 'scalp_hedge';
+  const isScalpHedge = strategyId === 'scalp_hedge';
+  const effectiveBtRisk: RiskConfig =
+    strategyId === 'dual_side_hedge'
+      ? {
+          ...risk,
+          maxOpenPositions: Math.max(risk.maxOpenPositions, 2),
+          atrStopMultiplier: params.dual_side_hedge.stopLossAtr,
+          rewardToRisk: params.dual_side_hedge.takeProfitAtr / Math.max(params.dual_side_hedge.stopLossAtr, 0.2),
+        }
+      : isScalpHedge
+        ? {
+            ...risk,
+            maxOpenPositions: Math.max(risk.maxOpenPositions, params.scalp_hedge.maxLayers),
+            atrStopMultiplier: Math.max(risk.atrStopMultiplier, 2.8),
+            rewardToRisk: 2.0,
+          }
+        : risk;
 
   for (let i = 60; i < candles.length; i++) {
     const bar = candles[i];
     const dayKey = new Date(bar.time).toISOString().slice(0, 10);
     if (dayKey !== lastDayKey) {
       lastDayKey = dayKey;
-      dailyStartEquity = balance + (openPos ? openPos.unrealizedPnl : 0);
-      // Reset daily-loss halt on next trading day in backtest
+      const openUnrl = openPositions.reduce((s, p) => s + p.unrealizedPnl, 0);
+      dailyStartEquity = balance + openUnrl;
       if (haltReason && haltReason.startsWith('Daily loss')) {
         haltReason = null;
       }
     }
 
-    // 1. Manage open position against bar high/low
-    if (openPos) {
+    // 1. Manage all open positions against bar high/low
+    const surviving: OpenPosition[] = [];
+    for (const openPos of openPositions) {
       const hitStop =
         openPos.side === 'LONG' ? bar.low <= openPos.stopLoss : bar.high >= openPos.stopLoss;
       const hitTarget =
@@ -556,7 +623,6 @@ export function runBacktest(
           openedAt: openPos.openedAt,
           closedAt: bar.time,
         });
-        openPos = null;
       } else {
         openPos.currentPrice = bar.close;
         openPos.unrealizedPnl =
@@ -564,62 +630,93 @@ export function runBacktest(
             ? (bar.close - openPos.entryPrice) * openPos.quantity
             : (openPos.entryPrice - bar.close) * openPos.quantity;
         const atrProxy = Math.max((bar.high - bar.low) * 1.4, bar.close * 0.004);
-        const trail = applyTrailingStop(openPos, bar.close, atrProxy, risk, priceDecimals);
+        const trail = applyTrailingStop(openPos, bar.close, atrProxy, effectiveBtRisk, priceDecimals);
         if (trail.moved) {
           openPos.stopLoss = trail.stopLoss;
           openPos.trailingActive = trail.trailingActive;
         }
+        surviving.push(openPos);
+      }
+    }
+    openPositions = surviving;
+
+    // Close entire scalp-hedge basket together if combined P&L reaches basketTargetPct
+    if (isScalpHedge && openPositions.length >= 2) {
+      const basketPnl = openPositions.reduce((s, p) => s + p.unrealizedPnl - p.feesPaid, 0);
+      const targetUsd = initialCapital * (params.scalp_hedge.basketTargetPct / 100);
+      if (basketPnl >= targetUsd) {
+        for (const openPos of openPositions) {
+          const exitFee = openPos.quantity * bar.close * feeRate;
+          const grossPnl =
+            openPos.side === 'LONG'
+              ? (bar.close - openPos.entryPrice) * openPos.quantity
+              : (openPos.entryPrice - bar.close) * openPos.quantity;
+          const totalFees = openPos.feesPaid + exitFee;
+          const realizedPnl = grossPnl - totalFees;
+          balance += realizedPnl;
+          trades.push({
+            id: `bt_${i}_${trades.length + 1}`,
+            symbol,
+            broker: spec?.defaultBroker ?? 'paper',
+            strategyId,
+            side: openPos.side,
+            quantity: openPos.quantity,
+            entryPrice: openPos.entryPrice,
+            exitPrice: bar.close,
+            stopLoss: openPos.stopLoss,
+            takeProfit: openPos.takeProfit,
+            realizedPnl,
+            rMultiple: openPos.riskAmount > 0 ? realizedPnl / openPos.riskAmount : 0,
+            fees: totalFees,
+            exitReason: 'Hedge Basket TP',
+            openedAt: openPos.openedAt,
+            closedAt: bar.time,
+          });
+        }
+        openPositions = [];
       }
     }
 
-    const activeList = openPos ? [openPos] : [];
-    const snap = evaluateRiskSnapshot(
+    let snap = evaluateRiskSnapshot(
       initialCapital,
       balance,
       peakEquity,
       dailyStartEquity,
-      activeList,
-      risk,
+      openPositions,
+      effectiveBtRisk,
       haltReason,
     );
     peakEquity = snap.peakEquity;
     haltReason = snap.haltReason;
 
-    // 2. Evaluate new entry when flat and risk engine permits
-    if (!openPos && !haltReason) {
-      const signal = evaluateStrategyAtIndex(symbol, strategyId, candles, i, risk, params);
-      if (signal.direction === 'LONG' || signal.direction === 'SHORT') {
+    // 2. Evaluate new entry / hedge legs
+    if (!haltReason) {
+      const openLeg = (side: 'LONG' | 'SHORT', atrVal: number, scale: number) => {
         const entryWithSlip = roundTo(
-          signal.direction === 'LONG'
-            ? bar.close * (1 + slippageRate)
-            : bar.close * (1 - slippageRate),
+          side === 'LONG' ? bar.close * (1 + slippageRate) : bar.close * (1 - slippageRate),
           priceDecimals,
         );
-        const levels = calculateStopAndTarget(
-          signal.direction,
-          entryWithSlip,
-          signal.atr,
-          risk,
-          priceDecimals,
-        );
+        const levels = calculateStopAndTarget(side, entryWithSlip, atrVal, effectiveBtRisk, priceDecimals);
         const sized = sizePosition(
           symbol,
-          signal.direction,
+          side,
           entryWithSlip,
           levels.stopLoss,
           levels.takeProfit,
           snap,
-          activeList,
-          risk,
+          openPositions,
+          effectiveBtRisk,
+          isHedgeStrategy,
+          scale,
         );
         if (sized.allowed) {
           const entryFee = sized.quantity * entryWithSlip * feeRate;
-          openPos = {
-            id: `bt_open_${i}`,
+          openPositions.push({
+            id: `bt_open_${i}_${side}`,
             symbol,
             broker: spec?.defaultBroker ?? 'paper',
             strategyId,
-            side: signal.direction,
+            side,
             quantity: sized.quantity,
             entryPrice: entryWithSlip,
             currentPrice: entryWithSlip,
@@ -633,12 +730,67 @@ export function runBacktest(
             feesPaid: entryFee,
             trailingActive: false,
             openedAt: bar.time,
-          };
+          });
+          snap = evaluateRiskSnapshot(
+            initialCapital,
+            balance,
+            peakEquity,
+            dailyStartEquity,
+            openPositions,
+            effectiveBtRisk,
+            haltReason,
+          );
+        }
+      };
+
+      if (strategyId === 'dual_side_hedge') {
+        const hp = params.dual_side_hedge;
+        const signal = evaluateStrategyAtIndex(symbol, strategyId, candles, i, effectiveBtRisk, params);
+        const hasLong = openPositions.find((p) => p.side === 'LONG');
+        const hasShort = openPositions.find((p) => p.side === 'SHORT');
+        if (hp.autoOpenBoth) {
+          if (!hasLong) openLeg('LONG', signal.atr, 1.0);
+          if (!hasShort) openLeg('SHORT', signal.atr, hp.hedgeLotRatio);
+        } else if (!hasLong && !hasShort) {
+          if (signal.direction === 'LONG' || signal.direction === 'SHORT') {
+            openLeg(signal.direction, signal.atr, 1.0);
+          }
+        } else if (hasLong && !hasShort) {
+          if (hasLong.entryPrice - bar.close >= Math.max(signal.atr * hp.hedgeTriggerAtr, bar.close * 0.0015)) {
+            openLeg('SHORT', signal.atr, hp.hedgeLotRatio);
+          }
+        } else if (hasShort && !hasLong) {
+          if (bar.close - hasShort.entryPrice >= Math.max(signal.atr * hp.hedgeTriggerAtr, bar.close * 0.0015)) {
+            openLeg('LONG', signal.atr, hp.hedgeLotRatio);
+          }
+        }
+      } else if (isScalpHedge) {
+        const sp = params.scalp_hedge;
+        const signal = evaluateStrategyAtIndex(symbol, strategyId, candles, i, effectiveBtRisk, params);
+        const hasLong = openPositions.find((p) => p.side === 'LONG');
+        const hasShort = openPositions.find((p) => p.side === 'SHORT');
+        if (!hasLong && !hasShort) {
+          if (signal.direction === 'LONG' || signal.direction === 'SHORT') {
+            openLeg(signal.direction, signal.atr, 1.0);
+          }
+        } else if (openPositions.length < sp.maxLayers) {
+          const zone = Math.max(signal.atr * sp.zoneAtr, bar.close * 0.0018);
+          const scale = Math.min(2.0, Math.pow(sp.recoveryMultiplier, openPositions.length));
+          if (hasLong && !hasShort && hasLong.entryPrice - bar.close >= zone) {
+            openLeg('SHORT', signal.atr, scale);
+          } else if (hasShort && !hasLong && bar.close - hasShort.entryPrice >= zone) {
+            openLeg('LONG', signal.atr, scale);
+          }
+        }
+      } else if (openPositions.length === 0) {
+        const signal = evaluateStrategyAtIndex(symbol, strategyId, candles, i, risk, params);
+        if (signal.direction === 'LONG' || signal.direction === 'SHORT') {
+          openLeg(signal.direction, signal.atr, 1.0);
         }
       }
     }
 
-    const curEquity = balance + (openPos ? openPos.unrealizedPnl : 0);
+    const curEquity = balance + openPositions.reduce((s, p) => s + p.unrealizedPnl, 0);
     const curPeak = Math.max(peakEquity, curEquity);
     const ddPct = curPeak > 0 ? ((curPeak - curEquity) / curPeak) * 100 : 0;
     equityCurve.push({
@@ -649,35 +801,37 @@ export function runBacktest(
     });
   }
 
-  // Close residual position at final bar close for complete accounting
-  if (openPos && candles.length > 0) {
+  // Close residual positions at final bar close for complete accounting
+  if (openPositions.length > 0 && candles.length > 0) {
     const lastBar = candles[candles.length - 1];
-    const exitFee = openPos.quantity * lastBar.close * feeRate;
-    const grossPnl =
-      openPos.side === 'LONG'
-        ? (lastBar.close - openPos.entryPrice) * openPos.quantity
-        : (openPos.entryPrice - lastBar.close) * openPos.quantity;
-    const totalFees = openPos.feesPaid + exitFee;
-    const realizedPnl = grossPnl - totalFees;
-    balance += realizedPnl;
-    trades.push({
-      id: `bt_final_${trades.length + 1}`,
-      symbol,
-      broker: spec?.defaultBroker ?? 'paper',
-      strategyId,
-      side: openPos.side,
-      quantity: openPos.quantity,
-      entryPrice: openPos.entryPrice,
-      exitPrice: lastBar.close,
-      stopLoss: openPos.stopLoss,
-      takeProfit: openPos.takeProfit,
-      realizedPnl,
-      rMultiple: openPos.riskAmount > 0 ? realizedPnl / openPos.riskAmount : 0,
-      fees: totalFees,
-      exitReason: 'End of Window',
-      openedAt: openPos.openedAt,
-      closedAt: lastBar.time,
-    });
+    for (const openPos of openPositions) {
+      const exitFee = openPos.quantity * lastBar.close * feeRate;
+      const grossPnl =
+        openPos.side === 'LONG'
+          ? (lastBar.close - openPos.entryPrice) * openPos.quantity
+          : (openPos.entryPrice - lastBar.close) * openPos.quantity;
+      const totalFees = openPos.feesPaid + exitFee;
+      const realizedPnl = grossPnl - totalFees;
+      balance += realizedPnl;
+      trades.push({
+        id: `bt_final_${trades.length + 1}`,
+        symbol,
+        broker: spec?.defaultBroker ?? 'paper',
+        strategyId,
+        side: openPos.side,
+        quantity: openPos.quantity,
+        entryPrice: openPos.entryPrice,
+        exitPrice: lastBar.close,
+        stopLoss: openPos.stopLoss,
+        takeProfit: openPos.takeProfit,
+        realizedPnl,
+        rMultiple: openPos.riskAmount > 0 ? realizedPnl / openPos.riskAmount : 0,
+        fees: totalFees,
+        exitReason: 'End of Window',
+        openedAt: openPos.openedAt,
+        closedAt: lastBar.time,
+      });
+    }
   }
 
   const wins = trades.filter((t) => t.realizedPnl > 0);

@@ -112,6 +112,8 @@ export function sizePosition(
   snapshot: RiskSnapshot,
   positions: OpenPosition[],
   risk: RiskConfig,
+  allowHedge = false,
+  riskScale = 1.0,
 ): PositionSizingResult {
   const spec = getInstrument(symbol);
   const qtyDecimals = spec?.qtyDecimals ?? 4;
@@ -142,7 +144,20 @@ export function sizePosition(
     };
   }
 
-  if (positions.some((p) => p.symbol === symbol)) {
+  if (allowHedge) {
+    if (positions.some((p) => p.symbol === symbol && p.side === side)) {
+      return {
+        allowed: false,
+        reason: `Active ${side} position already open for ${symbol}.`,
+        quantity: 0,
+        notionalUsd: 0,
+        riskAmountUsd: 0,
+        stopDistance: Math.abs(entryPrice - stopLoss),
+        stopLoss,
+        takeProfit,
+      };
+    }
+  } else if (positions.some((p) => p.symbol === symbol)) {
     return {
       allowed: false,
       reason: `Active position already open for ${symbol}.`,
@@ -170,17 +185,19 @@ export function sizePosition(
   }
 
   // Fixed-fractional risk sizing
-  const targetRiskUsd = snapshot.equity * (risk.riskPerTradePct / 100);
+  const safeScale = Math.max(0.2, Math.min(2.0, riskScale));
+  const targetRiskUsd = snapshot.equity * ((risk.riskPerTradePct * safeScale) / 100);
   let rawQty = targetRiskUsd / stopDistance;
 
-  // Enforce per-asset exposure cap
+  // Enforce per-asset (or per-leg when hedging) exposure cap
   const maxNotionalUsd = snapshot.equity * (risk.maxAssetExposurePct / 100);
   if (rawQty * entryPrice > maxNotionalUsd) {
     rawQty = maxNotionalUsd / entryPrice;
   }
 
-  // Ensure total notional fits within available equity (up to 1.5x margin)
-  const remainingBuyingPower = Math.max(0, snapshot.equity * 1.5 - snapshot.openExposureUsd);
+  // Ensure total notional fits within available equity (up to 1.5x margin, 2.0x when hedging opposing legs)
+  const marginMult = allowHedge ? 2.0 : 1.5;
+  const remainingBuyingPower = Math.max(0, snapshot.equity * marginMult - snapshot.openExposureUsd);
   if (rawQty * entryPrice > remainingBuyingPower) {
     rawQty = remainingBuyingPower / entryPrice;
   }

@@ -108,6 +108,10 @@ export function strategyLabel(id: string): string {
       return 'Donchian Breakout';
     case 'vwap_macd_reclaim':
       return 'VWAP & MACD';
+    case 'dual_side_hedge':
+      return 'Dual-Side Hedge';
+    case 'scalp_hedge':
+      return 'Scalping Hedge';
     default:
       return 'Manual';
   }
